@@ -607,6 +607,13 @@ Interrupt Controllers
   the capacity available to later requests, and retrying the same EventIDs returns ``-EBUSY``.
   Published indirect Device table pages also remain reserved after failed device setup.
 
+LoRa
+====
+
+* :c:struct:`lora_modem_config_gfsk` has new members, which must be zero when they are not used.
+  An application that fills in such a structure member by member must initialize it first, for
+  example with ``= {0}``.
+
 MFD
 ===
 

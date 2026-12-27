@@ -614,6 +614,9 @@ LoRa
   An application that fills in such a structure member by member must initialize it first, for
   example with ``= {0}``.
 
+* The native SX126x driver now fails to initialize when the TCXO does not start. Check
+  ``dio3-tcxo-voltage`` and ``tcxo-power-startup-delay-ms`` in the devicetree of the board.
+
 MFD
 ===
 

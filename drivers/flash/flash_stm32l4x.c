@@ -75,6 +75,7 @@ static int write_dword(const struct device *dev, off_t offset, uint64_t val)
 	bool dcache_enabled = false;
 #endif /* CONTROL_DCACHE */
 	uint32_t tmp;
+	bool erased;
 	int rc;
 
 	/* if the control register is locked, do not fail silently */
@@ -93,8 +94,12 @@ static int write_dword(const struct device *dev, off_t offset, uint64_t val)
 	 * It is allowed to write only zeros over an already written dword
 	 * See 3.3.7 in reference manual.
 	 */
-	if ((flash[0] != 0xFFFFFFFFUL ||
-	     flash[1] != 0xFFFFFFFFUL) && val != 0UL) {
+#ifdef CONFIG_FLASH_STM32_ECC_NMI
+	erased = flash_stm32_read_dword(dev, offset) == UINT64_MAX;
+#else
+	erased = (flash[0] == 0xFFFFFFFFUL) && (flash[1] == 0xFFFFFFFFUL);
+#endif /* CONFIG_FLASH_STM32_ECC_NMI */
+	if (!erased && val != 0UL) {
 		LOG_ERR("Word at offs %ld not erased", (long)offset);
 		return -EIO;
 	}

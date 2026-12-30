@@ -512,6 +512,11 @@ Flash
              write-block-size = <16>;
      };
 
+* On STM32WL SoCs, the flash driver now installs an NMI handler, so that :c:func:`flash_read`
+  survives double words with an uncorrectable ECC error. Any other NMI resets the system instead of
+  hanging. Applications that install their own handler with ``z_arm_nmi_set_handler()`` must
+  disable :kconfig:option:`CONFIG_FLASH_STM32_ECC_NMI`.
+
 GPIO
 ====
 

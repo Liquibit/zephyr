@@ -17,6 +17,7 @@
 #include <zephyr/drivers/flash.h>
 #include <zephyr/drivers/flash/stm32_flash_api_extensions.h>
 #include <zephyr/init.h>
+#include <zephyr/sys/barrier.h>
 #include <soc.h>
 #include <stm32_ll_bus.h>
 #include <stm32_ll_flash.h>
@@ -137,6 +138,91 @@ static void flash_stm32_flush_caches(const struct device *dev, off_t offset, siz
 	sys_cache_data_invd_range((void *)(FLASH_STM32_BASE_ADDRESS + offset), len);
 }
 
+#ifdef CONFIG_FLASH_STM32_ECC_NMI
+
+/* There is a single NMI handler */
+BUILD_ASSERT(!IS_ENABLED(STM32_HSE_CSS), "The HSE clock security system uses the NMI as well");
+
+static volatile bool ecc_guarded;
+static volatile bool ecc_error;
+
+static void flash_stm32_nmi_handler(void)
+{
+	FLASH_TypeDef *regs = (FLASH_TypeDef *)DT_INST_REG_ADDR(0);
+
+	if (!ecc_guarded) {
+		/* Code or data in flash is damaged, or the NMI has another cause */
+		NVIC_SystemReset();
+	}
+
+	/* The flags are cleared by writing 1. ECCD raises the NMI for as long as it is set. */
+	regs->ECCR |= FLASH_ECCR_ECCD | FLASH_ECCR_ECCC;
+	(void)regs->ECCR;
+	barrier_dsync_fence_full();
+
+	ecc_error = true;
+}
+
+uint64_t flash_stm32_read_dword(const struct device *dev, off_t offset)
+{
+	const volatile uint64_t *flash =
+		(const volatile uint64_t *)((uintptr_t)FLASH_STM32_BASE_ADDRESS + offset);
+	uint64_t data;
+	unsigned int key;
+	bool error;
+
+	/* Nothing else reads the flash while interrupts are locked: an NMI concerns this read */
+	key = irq_lock();
+	ecc_error = false;
+	ecc_guarded = true;
+
+	data = *flash;
+
+	/* Take the NMI of this read, if any, before the guard ends */
+	barrier_dsync_fence_full();
+	(void)FLASH_STM32_REGS(dev)->ECCR;
+	barrier_isync_fence_full();
+
+	ecc_guarded = false;
+	error = ecc_error;
+	irq_unlock(key);
+
+	if (error) {
+		LOG_DBG("ECC error at offset %ld", (long)offset);
+		/* The next read of a cached double word would not report the error */
+		flash_stm32_flush_caches(dev, offset, sizeof(data));
+		data = 0U;
+	}
+
+	return data;
+}
+
+static void flash_stm32_read_data(const struct device *dev, off_t offset, void *data, size_t len)
+{
+	uint8_t *dst = data;
+	uint64_t dword;
+	size_t pos;
+	size_t chunk;
+
+	for (; len > 0U; offset += chunk, dst += chunk, len -= chunk) {
+		pos = offset % sizeof(dword);
+		chunk = MIN(sizeof(dword) - pos, len);
+		dword = flash_stm32_read_dword(dev, offset - pos);
+		memcpy(dst, (uint8_t *)&dword + pos, chunk);
+	}
+}
+
+#else /* CONFIG_FLASH_STM32_ECC_NMI */
+
+static void flash_stm32_read_data(const struct device *dev, off_t offset, void *data, size_t len)
+{
+	ARG_UNUSED(dev);
+
+	memcpy(data, (uint8_t *)FLASH_STM32_BASE_ADDRESS + offset, len);
+}
+
+#endif /* CONFIG_FLASH_STM32_ECC_NMI */
+
 static int flash_stm32_read(const struct device *dev, off_t offset, void *data, size_t len)
 {
 	if (!flash_stm32_valid_range(dev, offset, len, false)) {
@@ -150,7 +236,7 @@ static int flash_stm32_read(const struct device *dev, off_t offset, void *data, 
 
 	LOG_DBG("Read offset: %ld, len: %zu", (long)offset, len);
 
-	memcpy(data, (uint8_t *)FLASH_STM32_BASE_ADDRESS + offset, len);
+	flash_stm32_read_data(dev, offset, data, len);
 
 	return 0;
 }
@@ -547,6 +633,10 @@ static int stm32_flash_init(const struct device *dev)
 #ifdef CONFIG_SOC_SERIES_STM32WBX
 	LL_AHB3_GRP1_EnableClock(LL_AHB3_GRP1_PERIPH_HSEM);
 #endif /* CONFIG_SOC_SERIES_STM32WBX */
+
+#ifdef CONFIG_FLASH_STM32_ECC_NMI
+	z_arm_nmi_set_handler(flash_stm32_nmi_handler);
+#endif /* CONFIG_FLASH_STM32_ECC_NMI */
 
 	flash_stm32_sem_init(dev);
 

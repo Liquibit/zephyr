@@ -368,6 +368,11 @@ int flash_stm32_option_bytes_write(const struct device *dev, uint32_t mask,
 
 int flash_stm32_cr_lock(const struct device *dev, bool enable);
 
+#ifdef CONFIG_FLASH_STM32_ECC_NMI
+/* Read the double word at an aligned offset: zero if it has an uncorrectable ECC error */
+uint64_t flash_stm32_read_dword(const struct device *dev, off_t offset);
+#endif /* CONFIG_FLASH_STM32_ECC_NMI */
+
 #ifdef CONFIG_SOC_SERIES_STM32WBX
 int flash_stm32_check_status(const struct device *dev);
 #endif /* CONFIG_SOC_SERIES_STM32WBX */

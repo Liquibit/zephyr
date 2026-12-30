@@ -113,6 +113,20 @@ config FLASH_STM32_ACCEPT_UNALIGNED_WRITES
 	  Contents of the flash after unaligned writes depend on the flash hardware details.
 	  The operation may fault.
 
+config FLASH_STM32_ECC_NMI
+	bool "Survive uncorrectable ECC errors in flash reads"
+	depends on SOC_SERIES_STM32WLX
+	default y
+	select RUNTIME_NMI
+	help
+	  A reset or a power failure while the flash is programmed or erased can
+	  leave double words whose error correction code is wrong. Reading one
+	  raises an NMI, which by default ends in an endless loop: a device with
+	  such a word in its storage partition would hang at each boot. With this
+	  option, flash_read() succeeds and returns zeros for such a double
+	  word, which a storage system rejects like any other incomplete write,
+	  until it erases the page. An NMI at any other time resets the system.
+
 if SOC_SERIES_STM32WBAX
 
 config STM32WBA_FLASH_MNGR_THREAD_STACK_SIZE

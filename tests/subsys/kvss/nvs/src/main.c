@@ -1306,4 +1306,50 @@ ZTEST_F(nvs, test_nvs_sector_close_error)
 	zassert_equal(data, value, "unexpected value %x", data);
 }
 
+#ifdef CONFIG_FLASH_SIMULATOR_EXPLICIT_ERASE
+static int fail_erase_unit(const struct device *dev, off_t offset)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(offset);
+
+	return -EIO;
+}
+
+/*
+ * The erase of the write sector was interrupted, which left it looking closed.
+ */
+ZTEST_F(nvs, test_nvs_interrupted_write_sector_erase)
+{
+	static const struct flash_simulator_cb fail_cb = {.erase_unit = fail_erase_unit};
+	struct nvs_fs *fs = &fixture->fs;
+	uint32_t garbage[2] = {0x5a5a5a5a, 0x5a5a5a5a};
+	uint32_t value = 0x12345678;
+	uint32_t data;
+	int err;
+
+	fs->sector_count = 3;
+	err = nvs_mount(fs);
+	zassert_ok(err, "nvs_mount call failure: %d", err);
+	zassert_equal(nvs_write(fs, TEST_DATA_ID, &value, sizeof(value)), sizeof(value));
+	zassert_ok(nvs_sector_use_next(fs));
+
+	/* The gc into sector 2 does not get to the erase of sector 0 */
+	flash_simulator_set_callbacks(flash_dev, &fail_cb);
+	err = nvs_sector_use_next(fs);
+	flash_simulator_set_callbacks(flash_dev, NULL);
+	zassert_equal(err, -EIO, "nvs_sector_use_next returned %d", err);
+	zassert_equal(fs->ate_wra >> ADDR_SECT_SHIFT, 2);
+
+	/* The next startup erases sector 2 again, and is interrupted */
+	zassert_ok(flash_erase(flash_dev, fs->offset + 2 * fs->sector_size, fs->sector_size));
+	zassert_ok(flash_write(flash_dev, fs->offset + 3 * fs->sector_size - sizeof(garbage),
+			       garbage, sizeof(garbage)));
+
+	err = nvs_mount(fs);
+	zassert_ok(err, "nvs_mount call failure: %d", err);
+	zassert_equal(nvs_read(fs, TEST_DATA_ID, &data, sizeof(data)), sizeof(data),
+		      "data of another sector is lost");
+	zassert_equal(data, value, "unexpected value %x", data);
+}
+#endif /* CONFIG_FLASH_SIMULATOR_EXPLICIT_ERASE */
 #endif /* CONFIG_TEST_NVS_SIMULATOR */

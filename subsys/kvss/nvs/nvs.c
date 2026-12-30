@@ -970,6 +970,50 @@ gc_done:
 	return rc;
 }
 
+/* When gc is interrupted, the next startup first erases the write sector again.
+ * A sector whose erase is interrupted can contain anything, so it can look
+ * closed, and then no sector is open. It is the only sector without any valid
+ * ate in that case. Erase it: startup then finds it open and restarts gc.
+ */
+static int nvs_reopen_write_sector(struct nvs_fs *fs, uint32_t *addr)
+{
+	size_t ate_size = nvs_al_size(fs, sizeof(struct nvs_ate));
+	struct nvs_ate ate;
+	uint32_t ate_addr;
+	bool found = false;
+	bool used;
+	int rc;
+
+	for (uint16_t i = 0; i < fs->sector_count; i++) {
+		used = false;
+		for (uint32_t end = fs->sector_size; !used && (end >= ate_size); end -= ate_size) {
+			ate_addr = (i << ADDR_SECT_SHIFT) + (end - ate_size);
+			rc = nvs_flash_ate_rd(fs, ate_addr, &ate);
+			if (rc) {
+				return rc;
+			}
+			used = nvs_ate_valid(fs, ate_addr, &ate);
+		}
+
+		if (used) {
+			continue;
+		}
+		if (found) {
+			return -EDEADLK;
+		}
+		found = true;
+		*addr = (i << ADDR_SECT_SHIFT) + (uint16_t)(fs->sector_size - ate_size);
+	}
+
+	if (!found) {
+		return -EDEADLK;
+	}
+
+	LOG_INF("No open sector, erasing sector %d", *addr >> ADDR_SECT_SHIFT);
+
+	return nvs_flash_erase_sector(fs, *addr);
+}
+
 static int nvs_startup(struct nvs_fs *fs)
 {
 	int rc;
@@ -1006,8 +1050,17 @@ static int nvs_startup(struct nvs_fs *fs)
 			}
 		}
 	}
-	/* all sectors are closed, this is not a nvs fs or irreparably corrupted */
+	rc = 0;
 	if (closed_sectors == fs->sector_count) {
+		rc = nvs_reopen_write_sector(fs, &addr);
+		if (!rc) {
+			i = addr >> ADDR_SECT_SHIFT;
+		} else if (rc != -EDEADLK) {
+			goto end;
+		}
+	}
+	/* all sectors are closed, this is not a nvs fs or irreparably corrupted */
+	if (rc) {
 #ifdef CONFIG_NVS_INIT_BAD_MEMORY_REGION
 		LOG_WRN("All sectors closed, erasing all sectors...");
 		rc = flash_flatten(fs->flash_device, fs->offset,
@@ -1020,7 +1073,6 @@ static int nvs_startup(struct nvs_fs *fs)
 		addr = ((fs->sector_count - 1) << ADDR_SECT_SHIFT) +
 		       (uint16_t)(fs->sector_size - ate_size);
 #else
-		rc = -EDEADLK;
 		goto end;
 #endif
 	}

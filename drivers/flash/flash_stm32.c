@@ -119,7 +119,8 @@ static void flash_stm32_flush_caches(const struct device *dev, off_t offset, siz
 {
 	ARG_UNUSED(dev);
 #if defined(CONFIG_SOC_SERIES_STM32F4X) || defined(CONFIG_SOC_SERIES_STM32L4X) ||                \
-	defined(CONFIG_SOC_SERIES_STM32WBX) || defined(CONFIG_SOC_SERIES_STM32G4X)
+	defined(CONFIG_SOC_SERIES_STM32WBX) || defined(CONFIG_SOC_SERIES_STM32G4X) ||              \
+	defined(CONFIG_SOC_SERIES_STM32WLX)
 	ARG_UNUSED(offset);
 	ARG_UNUSED(len);
 

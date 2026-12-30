@@ -355,7 +355,8 @@ int i2c_stm32_recover_bus(const struct device *dev)
 restore:
 	ret2 = pinctrl_apply_state(config->pcfg, PINCTRL_STATE_DEFAULT);
 	if (ret2 != 0) {
-		return (error != 0) ? error : ret2;
+		error = (error != 0) ? error : ret2;
+		goto unlock;
 	}
 
 	/* Re-initialize the I2C peripheral after GPIO-based bus recovery.
@@ -367,10 +368,11 @@ restore:
 	if (ret2 != 0) {
 		LOG_ERR("failed to restore I2C peripheral after bus recovery: %d", ret2);
 		if (error == 0) {
-			return ret2;
+			error = ret2;
 		}
 	}
 
+unlock:
 #ifndef CONFIG_I2C_RTIO
 	k_sem_give(&data->bus_mutex);
 #endif

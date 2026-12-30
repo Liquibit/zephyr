@@ -1905,7 +1905,10 @@ static void set_rx(struct sx126x_emul_data *data, uint32_t timeout, bool continu
 {
 	struct sx126x_emul_chip *chip = &data->chip;
 
+	/* An STM32WL listens all the same, and hears nothing */
 	if (!ready_for_packet(data, CMD_SET_RX)) {
+		change_mode(data, SX126X_EMUL_MODE_RX);
+		chip->rssi_since_ns = INT64_MAX;
 		return;
 	}
 

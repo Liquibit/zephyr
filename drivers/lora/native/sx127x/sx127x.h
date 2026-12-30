@@ -61,6 +61,8 @@ struct sx127x_fsk_xfer {
 	uint16_t len;
 	/* Bytes written to or read from the FIFO so far */
 	uint16_t pos;
+	/* Sending: bytes of the packet given so far, those from the fill callback included */
+	uint32_t loaded;
 	/* Current FIFO threshold */
 	uint8_t threshold;
 	bool active;
@@ -156,6 +158,7 @@ int sx127x_lora_config_gfsk(const struct device *dev, const struct lora_modem_co
 int sx127x_gfsk_apply(const struct device *dev, const void *cfg);
 int sx127x_gfsk_tx_check(const struct device *dev, uint32_t len);
 int sx127x_gfsk_tx_start(const struct device *dev, const uint8_t *buf, uint32_t len);
+uint32_t sx127x_gfsk_tx_loaded(const struct device *dev);
 int sx127x_gfsk_rx_prepare(const struct device *dev);
 int sx127x_gfsk_rx_start(const struct device *dev);
 int sx127x_gfsk_irq_get(const struct device *dev, uint32_t *irq);

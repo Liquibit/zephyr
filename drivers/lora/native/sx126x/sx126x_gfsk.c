@@ -343,7 +343,7 @@ static int sx126x_config_gfsk(const struct device *dev, const struct lora_modem_
 	return 0;
 }
 
-static int sx126x_apply_gfsk_config(const struct device *dev, const void *cfg)
+int sx126x_apply_gfsk_config(const struct device *dev, const void *cfg)
 {
 	const struct lora_modem_config_gfsk *gfsk = cfg;
 	struct sx126x_data *data = dev->data;
@@ -448,6 +448,15 @@ void sx126x_gfsk_sleep(const struct device *dev)
 	struct sx126x_data *data = dev->data;
 
 	data->xfer.match = SX126X_GFSK_MATCH_UNKNOWN;
+}
+
+void sx126x_gfsk_forget(const struct device *dev)
+{
+	struct sx126x_data *data = dev->data;
+
+	sx126x_gfsk_stop(dev);
+	data->xfer.match = SX126X_GFSK_MATCH_UNKNOWN;
+	data->xfer.infinite = false;
 }
 
 /* Come back once the radio has moved by this many bytes */
@@ -642,8 +651,7 @@ int sx126x_gfsk_tx_start(const struct device *dev, const uint8_t *buf, uint32_t 
 
 	xfer->state = SX126X_GFSK_TX;
 
-	/* A packet that goes on has no known duration: the driver ends it when the data stops */
-	ret = sx126x_set_tx(dev, xfer->fill ? 0U : SX126X_TX_TIMEOUT_MS);
+	ret = sx126x_set_tx(dev);
 	if (ret < 0) {
 		goto failed;
 	}
@@ -663,6 +671,13 @@ int sx126x_gfsk_tx_start(const struct device *dev, const uint8_t *buf, uint32_t 
 
 failed:
 	return sx126x_gfsk_start_failed(dev, ret);
+}
+
+uint32_t sx126x_gfsk_tx_loaded(const struct device *dev)
+{
+	struct sx126x_data *data = dev->data;
+
+	return data->xfer.total;
 }
 
 static int sx126x_gfsk_tx_done(const struct device *dev, uint32_t *irq)

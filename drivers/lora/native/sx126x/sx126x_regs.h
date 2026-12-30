@@ -295,9 +295,9 @@
 #define SX126X_REG_RANDOM_NUMBER_GEN        0x0819
 
 /* Status Byte Decoding */
-#define SX126X_STATUS_CHIP_MODE_MASK        0xE0
-#define SX126X_STATUS_CHIP_MODE_SHIFT       5
-#define SX126X_STATUS_CMD_STATUS_MASK       0x1E
+#define SX126X_STATUS_CHIP_MODE_MASK        0x70
+#define SX126X_STATUS_CHIP_MODE_SHIFT       4
+#define SX126X_STATUS_CMD_STATUS_MASK       0x0E
 #define SX126X_STATUS_CMD_STATUS_SHIFT      1
 
 /* Chip Modes */

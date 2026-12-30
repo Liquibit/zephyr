@@ -17,10 +17,23 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(lora_radio, CONFIG_LORA_LOG_LEVEL);
 
+/*
+ * What a transmission may take beyond its time on air: the start of the oscillator and of the power
+ * amplifier. An eighth of the time on air is added to it, for a system clock that runs from an RC
+ * oscillator. Neither matters much: it only takes that long to notice a radio that has failed.
+ */
+#define LORA_RADIO_TX_MARGIN_MS 100U
+
+/* Waits between the attempts to resume a reception, doubled each time. The first one has none. */
+#define LORA_RADIO_RETRY_MIN_MS 100U
+#define LORA_RADIO_RETRY_MAX_MS 10000U
+
 /* A caller blocked on an operation, and where its result goes */
 struct lora_radio_waiter {
 	struct k_sem done;
 	int status;
+	/* Sending: when to look whether the transmission still goes on */
+	uint32_t check_ms;
 	uint8_t *buf;
 	uint8_t size;
 	int16_t *rssi;
@@ -29,18 +42,70 @@ struct lora_radio_waiter {
 	bool continuous;
 };
 
-/* Leave the radio idle: in standby while it is kept awake, else asleep */
-static void lora_radio_idle(const struct device *dev)
+/* Whether an error comes from the radio, and not from the caller or one of its callbacks */
+static bool lora_radio_is_failure(int err)
+{
+	return (err < 0) && (err != -ECANCELED) && (err != -EINVAL) && (err != -ENOTSUP);
+}
+
+/* Reset a radio that has failed */
+static int lora_radio_recover(const struct device *dev)
+{
+	const struct lora_radio_config *config = dev->config;
+	struct lora_radio_data *data = dev->data;
+	int ret;
+
+	ret = config->ops->recover(dev);
+	data->failed = (ret < 0);
+	if (ret < 0) {
+		LOG_ERR("Failed to recover the radio: %d", ret);
+		/* What can still be switched off */
+		(void)config->ops->sleep(dev);
+		return ret;
+	}
+
+	data->irq_stale = false;
+	LOG_WRN("Radio reset after a failure");
+
+	return 0;
+}
+
+/* Put the radio in standby while it is kept awake, else to sleep */
+static int lora_radio_rest(const struct device *dev)
 {
 	const struct lora_radio_config *config = dev->config;
 	struct lora_radio_data *data = dev->data;
 
-	/* Best effort: the next operation wakes the radio again */
 	if (data->keep_awake && config->ops->standby != NULL) {
-		(void)config->ops->standby(dev);
-	} else {
-		(void)config->ops->sleep(dev);
+		return config->ops->standby(dev);
 	}
+
+	return config->ops->sleep(dev);
+}
+
+/* Leave the radio idle */
+static void lora_radio_idle(const struct device *dev)
+{
+	struct lora_radio_data *data = dev->data;
+
+	if (!data->failed) {
+		data->failed = (lora_radio_rest(dev) < 0);
+	}
+
+	/*
+	 * It may go on sending or listening until it is reset. That takes time and stack, so it is
+	 * left to the work, or to the next operation if that comes first.
+	 */
+	if (data->failed) {
+		k_work_reschedule(&data->check_work, K_NO_WAIT);
+	}
+}
+
+/* Look after the operation in flight in ms */
+static void lora_radio_check_in(struct lora_radio_data *data, uint32_t ms)
+{
+	data->check_at = sys_timepoint_calc(K_MSEC(ms));
+	k_work_reschedule(&data->check_work, K_MSEC(ms));
 }
 
 /* Claim the radio for an operation and wake it up */
@@ -49,31 +114,31 @@ static int lora_radio_op_begin(const struct device *dev, enum lora_radio_op op)
 	const struct lora_radio_config *config = dev->config;
 	struct lora_radio_data *data = dev->data;
 	uint32_t stale;
-	int ret;
+	int ret = 0;
 
 	if (data->op != LORA_RADIO_OP_NONE) {
 		return -EBUSY;
 	}
 
-	ret = config->ops->wake(dev, op);
-	if (ret < 0) {
-		/* It may be partly awake */
-		lora_radio_idle(dev);
-		return ret;
+	if (!data->failed) {
+		ret = config->ops->wake(dev, op);
+
+		/* Interrupts an earlier operation left behind are not this one's */
+		if (ret == 0 && data->irq_stale) {
+			ret = config->ops->irq_get(dev, &stale);
+			data->irq_stale = (ret < 0);
+		}
 	}
 
-	/* Interrupts an earlier operation left behind are not this one's */
-	if (data->irq_stale) {
-		ret = config->ops->irq_get(dev, &stale);
+	if (data->failed || ret < 0) {
+		ret = lora_radio_recover(dev);
 		if (ret < 0) {
-			lora_radio_idle(dev);
 			return ret;
 		}
-
-		data->irq_stale = false;
 	}
 
 	data->op = op;
+	data->check_at = sys_timepoint_calc(K_FOREVER);
 
 	return 0;
 }
@@ -89,6 +154,12 @@ static void lora_radio_op_end(const struct device *dev, int status)
 	data->tx_async_signal = NULL;
 	data->rx_cb = NULL;
 	data->rx_cb_user_data = NULL;
+
+	/*
+	 * No check any more. Not cancelled: while it runs, which can be what ends the operation,
+	 * the work would then refuse what is scheduled next.
+	 */
+	k_work_reschedule(&data->check_work, K_FOREVER);
 
 	lora_radio_idle(dev);
 
@@ -111,23 +182,31 @@ static int lora_radio_op_abort(const struct device *dev, int status)
 	const struct lora_radio_config *config = dev->config;
 	struct lora_radio_data *data = dev->data;
 	uint32_t stale;
-	int ret;
+	int ret = 0;
 
-	/*
-	 * Stopping a continuous wave also puts back the configuration it
-	 * replaced. If that fails, the settings of the radio are unknown:
-	 * require a new lora_config() before the next packet.
-	 */
-	ret = config->ops->stop(dev, data->op);
-	if ((ret < 0) && (data->op == LORA_RADIO_OP_CW)) {
-		data->configured = false;
+	/* A radio that has failed is stopped by its reset */
+	if (!data->failed) {
+		ret = config->ops->stop(dev, data->op);
+
+		/* What it raised meanwhile must not be taken for the next operation's */
+		data->failed = (ret < 0) || (config->ops->irq_get(dev, &stale) < 0);
 	}
 
-	/* What it raised meanwhile must not be taken for the next operation's */
-	data->irq_stale = (config->ops->irq_get(dev, &stale) < 0);
 	lora_radio_op_end(dev, status);
 
 	return ret;
+}
+
+/* End an operation that has failed */
+static void lora_radio_op_fail(const struct device *dev, int err)
+{
+	struct lora_radio_data *data = dev->data;
+
+	if (lora_radio_is_failure(err)) {
+		data->failed = true;
+	}
+
+	lora_radio_op_abort(dev, err);
 }
 
 static void lora_radio_register_waiter(struct lora_radio_data *data,
@@ -140,7 +219,7 @@ static void lora_radio_register_waiter(struct lora_radio_data *data,
 	data->waiter = waiter;
 }
 
-/* Wait for the operation to end, stopping it when it outlasts the timeout */
+/* Wait for the reception to end, stopping it when it outlasts the timeout */
 static int lora_radio_wait(const struct device *dev, struct lora_radio_waiter *waiter,
 			   k_timeout_t timeout)
 {
@@ -151,8 +230,7 @@ static int lora_radio_wait(const struct device *dev, struct lora_radio_waiter *w
 
 		/* Still registered: the interrupt work has not ended it meanwhile */
 		if (data->waiter == waiter) {
-			lora_radio_op_abort(dev,
-					    data->op == LORA_RADIO_OP_TX ? -ETIMEDOUT : -EAGAIN);
+			lora_radio_op_abort(dev, -EAGAIN);
 		}
 
 		k_mutex_unlock(&data->lock);
@@ -175,16 +253,71 @@ static int lora_radio_rx_arm(const struct device *dev, uint32_t timeout_ms)
 	return config->ops->rx_start(dev, timeout_ms);
 }
 
+/* Have a look at a plain reception without limit from time to time */
+static void lora_radio_rx_check_later(struct lora_radio_data *data)
+{
+	if (CONFIG_LORA_NATIVE_RADIO_RX_CHECK_PERIOD > 0 && data->op == LORA_RADIO_OP_RX) {
+		lora_radio_check_in(data, CONFIG_LORA_NATIVE_RADIO_RX_CHECK_PERIOD * MSEC_PER_SEC);
+	}
+}
+
+/* The radio has failed during a reception */
+static void lora_radio_rx_failed(const struct device *dev, int err)
+{
+	struct lora_radio_data *data = dev->data;
+
+	LOG_ERR("Reception failed: %d", err);
+	data->failed = true;
+
+	if (data->rx_cb == NULL) {
+		/* The one who waits for the packet gets to know */
+		lora_radio_op_abort(dev, err);
+		return;
+	}
+
+	/* Nobody would: the reception goes on, after a reset of the radio */
+	lora_radio_check_in(data, data->retry_ms);
+	data->retry_ms = CLAMP(2U * data->retry_ms, LORA_RADIO_RETRY_MIN_MS,
+			       LORA_RADIO_RETRY_MAX_MS);
+}
+
 static void lora_radio_rx_restart(const struct device *dev)
 {
+	struct lora_radio_data *data = dev->data;
 	int ret;
 
 	ret = lora_radio_rx_arm(dev, 0);
 	if (ret < 0) {
-		LOG_ERR("Failed to restart reception: %d", ret);
-		/* A continuous reception is still running */
-		lora_radio_op_abort(dev, ret);
+		lora_radio_rx_failed(dev, ret);
+		return;
 	}
+
+	data->retry_ms = 0U;
+}
+
+/* Try to go on with a reception during which the radio has failed */
+static void lora_radio_rx_resume(const struct device *dev)
+{
+	const struct lora_radio_config *config = dev->config;
+	struct lora_radio_data *data = dev->data;
+	int ret;
+
+	ret = lora_radio_recover(dev);
+	if (ret == 0) {
+		ret = config->ops->rx_prepare(dev);
+	}
+
+	if (ret == 0) {
+		ret = lora_radio_rx_arm(dev, 0);
+	}
+
+	if (ret < 0) {
+		lora_radio_rx_failed(dev, ret);
+		return;
+	}
+
+	/* The next wait is kept until the reception is known to work */
+	lora_radio_rx_check_later(data);
 }
 
 static void lora_radio_rx_done(const struct device *dev, uint32_t irq_status)
@@ -230,26 +363,27 @@ static void lora_radio_rx_done(const struct device *dev, uint32_t irq_status)
 		k_mutex_lock(&data->lock, K_FOREVER);
 	}
 
-	/* Restart the reception unless the callback ended it, even to start another */
-	if (data->ops_ended == ended) {
+	/*
+	 * Restart the reception unless the callback ended it, even to start another, or found the
+	 * radio to have failed
+	 */
+	if (data->ops_ended == ended && !data->failed) {
 		lora_radio_rx_restart(dev);
 	}
 }
 
-static void lora_radio_irq_work_handler(struct k_work *work)
+/* Handle what the radio has raised, if anything */
+static void lora_radio_irq_handle(const struct device *dev)
 {
-	struct lora_radio_data *data = CONTAINER_OF(work, struct lora_radio_data, irq_work);
-	const struct device *dev = data->dev;
 	const struct lora_radio_config *config = dev->config;
 	const struct lora_radio_ops *ops = config->ops;
+	struct lora_radio_data *data = dev->data;
 	uint32_t irq_status = 0;
 	int ret;
 
-	k_mutex_lock(&data->lock, K_FOREVER);
-
-	/* Asleep with nothing in flight, the radio cannot be asked */
-	if (data->op == LORA_RADIO_OP_NONE && ops->sleeps) {
-		goto unlock;
+	/* Asleep with nothing in flight, or after a failure, the radio cannot be asked */
+	if ((data->op == LORA_RADIO_OP_NONE && ops->sleeps) || data->failed) {
+		return;
 	}
 
 	ret = ops->irq_get(dev, &irq_status);
@@ -258,13 +392,22 @@ static void lora_radio_irq_work_handler(struct k_work *work)
 		if (ret != -ECANCELED) {
 			LOG_ERR("Failed to get IRQ status: %d", ret);
 		}
+
 		/* How the operation went is unknown. CW is ended by its own caller. */
-		if (data->op != LORA_RADIO_OP_NONE && data->op != LORA_RADIO_OP_CW) {
-			lora_radio_op_abort(dev, ret);
-		} else {
-			data->irq_stale = true;
+		switch (data->op) {
+		case LORA_RADIO_OP_TX:
+			lora_radio_op_fail(dev, ret);
+			break;
+		case LORA_RADIO_OP_RX:
+		case LORA_RADIO_OP_RX_DUTY_CYCLE:
+			lora_radio_rx_failed(dev, ret);
+			break;
+		default:
+			data->failed = true;
+			break;
 		}
-		goto unlock;
+
+		return;
 	}
 
 	switch (data->op) {
@@ -279,7 +422,12 @@ static void lora_radio_irq_work_handler(struct k_work *work)
 		if ((irq_status & ops->irq_rx_done) != 0) {
 			lora_radio_rx_done(dev, irq_status);
 		} else if ((irq_status & ops->irq_timeout) != 0) {
-			lora_radio_op_end(dev, -EAGAIN);
+			if (data->rx_cb != NULL) {
+				/* It has no limit, so the radio has lost what it was told */
+				lora_radio_rx_failed(dev, -EIO);
+			} else {
+				lora_radio_op_end(dev, -EAGAIN);
+			}
 		}
 		break;
 	case LORA_RADIO_OP_RX_DUTY_CYCLE:
@@ -301,6 +449,133 @@ static void lora_radio_irq_work_handler(struct k_work *work)
 	if (data->op != LORA_RADIO_OP_NONE) {
 		ops->irq_rearm(dev);
 	}
+}
+
+static void lora_radio_irq_work_handler(struct k_work *work)
+{
+	struct lora_radio_data *data = CONTAINER_OF(work, struct lora_radio_data, irq_work);
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	lora_radio_irq_handle(data->dev);
+	k_mutex_unlock(&data->lock);
+}
+
+/*
+ * Note how much of the packet being sent is loaded, and return how long that can take to send, in
+ * ms. The radio holds no more than the longest packet at a time.
+ */
+static uint32_t lora_radio_tx_time(const struct device *dev)
+{
+	const struct lora_radio_config *config = dev->config;
+	struct lora_radio_data *data = dev->data;
+	uint32_t airtime;
+
+	if (config->ops->tx_loaded != NULL) {
+		data->tx_len = MAX(data->tx_len, config->ops->tx_loaded(dev));
+	}
+
+	airtime = config->ops->airtime(dev, MIN(data->tx_len, LORA_RADIO_MAX_PAYLOAD_LEN));
+
+	return airtime + airtime / 8U + LORA_RADIO_TX_MARGIN_MS;
+}
+
+/*
+ * The bytes the radio had at the last check have had the time to go out. Returns when to check
+ * again, in ms, if there have been more since: a packet can go on without limit.
+ */
+static uint32_t lora_radio_tx_check(const struct device *dev)
+{
+	struct lora_radio_data *data = dev->data;
+	uint32_t len = data->tx_len;
+	uint32_t next;
+
+	/* The packet may be over, its interrupt lost or yet to be handled */
+	lora_radio_irq_handle(dev);
+	if (data->op != LORA_RADIO_OP_TX) {
+		return 0U;
+	}
+
+	next = lora_radio_tx_time(dev);
+	if (data->tx_len != len) {
+		return next;
+	}
+
+	LOG_ERR("Transmission does not end");
+	lora_radio_op_fail(dev, -ETIMEDOUT);
+
+	return 0U;
+}
+
+/* Check that the radio still listens: it says nothing when it does not */
+static void lora_radio_rx_check(const struct device *dev)
+{
+	const struct lora_radio_config *config = dev->config;
+	struct lora_radio_data *data = dev->data;
+	uint32_t ended = data->ops_ended;
+	int ret;
+
+	/* An interrupt that was lost would be the last one */
+	lora_radio_irq_handle(dev);
+	if (data->ops_ended != ended || data->failed) {
+		return;
+	}
+
+	ret = config->ops->rx_check(dev);
+	if (ret < 0) {
+		lora_radio_rx_failed(dev, ret);
+		return;
+	}
+
+	data->retry_ms = 0U;
+	lora_radio_rx_check_later(data);
+}
+
+static void lora_radio_check_work_handler(struct k_work *work)
+{
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	struct lora_radio_data *data = CONTAINER_OF(dwork, struct lora_radio_data, check_work);
+	const struct device *dev = data->dev;
+	uint32_t next;
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+
+	if (data->op == LORA_RADIO_OP_NONE) {
+		/* Once: if this fails, the next operation tries again */
+		if (data->failed && lora_radio_recover(dev) == 0) {
+			data->failed = (lora_radio_rest(dev) < 0);
+		}
+
+		goto unlock;
+	}
+
+	/*
+	 * It was meant for an operation that has ended while this waited for the lock. The one in
+	 * flight has scheduled its own check, if it wants one.
+	 */
+	if (!sys_timepoint_expired(data->check_at)) {
+		goto unlock;
+	}
+
+	switch (data->op) {
+	case LORA_RADIO_OP_TX:
+		next = lora_radio_tx_check(dev);
+		if (next != 0U) {
+			lora_radio_check_in(data, next);
+		}
+		break;
+	case LORA_RADIO_OP_RX:
+	case LORA_RADIO_OP_RX_DUTY_CYCLE:
+		if (data->failed) {
+			lora_radio_rx_resume(dev);
+		} else if (data->op == LORA_RADIO_OP_RX) {
+			lora_radio_rx_check(dev);
+		} else {
+			/* Asleep most of the time, the radio is not asked */
+		}
+		break;
+	default:
+		break;
+	}
 
 unlock:
 	k_mutex_unlock(&data->lock);
@@ -319,9 +594,11 @@ void lora_radio_init(const struct device *dev)
 
 	k_mutex_init(&data->lock);
 	k_work_init(&data->irq_work, lora_radio_irq_work_handler);
+	k_work_init_delayable(&data->check_work, lora_radio_check_work_handler);
 	data->dev = dev;
 	data->op = LORA_RADIO_OP_NONE;
 	data->configured = false;
+	data->failed = false;
 }
 
 int lora_radio_configure(const struct device *dev, lora_radio_config_fn fn, const void *cfg)
@@ -339,6 +616,7 @@ int lora_radio_configure(const struct device *dev, lora_radio_config_fn fn, cons
 	ret = fn(dev, cfg);
 	/* A configuration that failed may have left the radio half set up */
 	data->configured = (ret >= 0);
+	data->failed = lora_radio_is_failure(ret);
 
 	lora_radio_op_end(dev, 0);
 
@@ -354,6 +632,7 @@ static int lora_radio_tx_start(const struct device *dev,
 {
 	const struct lora_radio_config *config = dev->config;
 	struct lora_radio_data *data = dev->data;
+	uint32_t check_ms;
 	int ret;
 
 	k_mutex_lock(&data->lock, K_FOREVER);
@@ -388,12 +667,21 @@ static int lora_radio_tx_start(const struct device *dev,
 
 	ret = config->ops->tx_start(dev, data_buf, data_len);
 	if (ret < 0) {
+		data->failed = lora_radio_is_failure(ret);
 		lora_radio_op_end(dev, ret);
 		goto unlock;
 	}
 
 	data->tx_async_signal = async;
 	lora_radio_register_waiter(data, waiter);
+
+	data->tx_len = data_len;
+	check_ms = lora_radio_tx_time(dev);
+	if (waiter != NULL) {
+		waiter->check_ms = check_ms;
+	} else {
+		lora_radio_check_in(data, check_ms);
+	}
 
 unlock:
 	k_mutex_unlock(&data->lock);
@@ -411,6 +699,7 @@ int lora_radio_send(const struct device *dev,
 		    uint8_t *data_buf, uint32_t data_len)
 {
 	struct lora_radio_waiter waiter = {0};
+	struct lora_radio_data *data = dev->data;
 	int ret;
 
 	ret = lora_radio_tx_start(dev, data_buf, data_len, NULL, &waiter);
@@ -418,12 +707,19 @@ int lora_radio_send(const struct device *dev,
 		return ret;
 	}
 
-	ret = lora_radio_wait(dev, &waiter, K_SECONDS(15));
-	if (ret == -ETIMEDOUT) {
-		LOG_ERR("TX timeout");
+	/* Checked from here, not from the work: this may be the thread that runs it */
+	while (k_sem_take(&waiter.done, K_MSEC(waiter.check_ms)) != 0) {
+		k_mutex_lock(&data->lock, K_FOREVER);
+
+		/* Still registered: the interrupt work has not ended it meanwhile */
+		if (data->waiter == &waiter) {
+			waiter.check_ms = lora_radio_tx_check(dev);
+		}
+
+		k_mutex_unlock(&data->lock);
 	}
 
-	return ret;
+	return waiter.status;
 }
 
 /*
@@ -466,6 +762,7 @@ static int lora_radio_rx_start(const struct device *dev, enum lora_radio_op op,
 	}
 
 	if (ret < 0) {
+		data->failed = lora_radio_is_failure(ret);
 		lora_radio_op_end(dev, ret);
 		goto unlock;
 	}
@@ -473,6 +770,11 @@ static int lora_radio_rx_start(const struct device *dev, enum lora_radio_op op,
 	data->rx_cb = cb;
 	data->rx_cb_user_data = user_data;
 	lora_radio_register_waiter(data, waiter);
+
+	data->retry_ms = 0U;
+	if (rx_ms == 0U) {
+		lora_radio_rx_check_later(data);
+	}
 
 unlock:
 	k_mutex_unlock(&data->lock);
@@ -586,7 +888,7 @@ int lora_radio_test_cw(const struct device *dev, uint32_t frequency,
 	ret = config->ops->cw_start(dev, frequency, tx_power);
 	if (ret < 0) {
 		/* It may have set up the radio for the carrier already */
-		lora_radio_op_abort(dev, ret);
+		lora_radio_op_fail(dev, ret);
 		goto unlock;
 	}
 
@@ -595,7 +897,6 @@ int lora_radio_test_cw(const struct device *dev, uint32_t frequency,
 	/* Wait for duration */
 	k_sleep(K_SECONDS(duration));
 
-	/* Stop CW, which fails when the configuration it replaced is lost */
 	k_mutex_lock(&data->lock, K_FOREVER);
 	ret = lora_radio_op_abort(dev, ret);
 
@@ -618,10 +919,15 @@ int lora_radio_rssi(const struct device *dev, int16_t *rssi)
 	k_mutex_lock(&data->lock, K_FOREVER);
 
 	/* Not in a duty cycle: the radio is asleep for most of it */
-	if (data->op == LORA_RADIO_OP_RX) {
-		ret = config->ops->rssi(dev, rssi);
-	} else {
+	if (data->op != LORA_RADIO_OP_RX) {
 		ret = -EBUSY;
+	} else if (data->failed) {
+		ret = -EIO;
+	} else {
+		ret = config->ops->rssi(dev, rssi);
+		if (lora_radio_is_failure(ret)) {
+			lora_radio_rx_failed(dev, ret);
+		}
 	}
 
 	k_mutex_unlock(&data->lock);
@@ -658,6 +964,7 @@ int lora_radio_keep_awake(const struct device *dev, bool enable)
 {
 	const struct lora_radio_config *config = dev->config;
 	struct lora_radio_data *data = dev->data;
+	bool was_awake;
 
 	if (config->ops->standby == NULL) {
 		return -ENOSYS;
@@ -665,12 +972,13 @@ int lora_radio_keep_awake(const struct device *dev, bool enable)
 
 	k_mutex_lock(&data->lock, K_FOREVER);
 
-	/* A radio left in standby goes to sleep, unless an operation has it */
-	if (data->keep_awake && !enable && data->op == LORA_RADIO_OP_NONE) {
-		(void)config->ops->sleep(dev);
-	}
-
+	was_awake = data->keep_awake;
 	data->keep_awake = enable;
+
+	/* A radio left in standby goes to sleep, unless an operation has it */
+	if (was_awake && !enable && data->op == LORA_RADIO_OP_NONE) {
+		lora_radio_idle(dev);
+	}
 
 	k_mutex_unlock(&data->lock);
 

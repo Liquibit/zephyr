@@ -711,6 +711,7 @@ static inline uint32_t lora_airtime(const struct device *dev, uint32_t data_len)
  * @retval 0 Success
  * @retval -ENOTSUP The radio cannot send a packet this long, see
  *         @ref lora_modem_config_gfsk.tx_fill_cb
+ * @retval -ETIMEDOUT The radio does not end the transmission
  * @return Another negative errno value on other failures
  */
 static inline int lora_send(const struct device *dev,
@@ -726,6 +727,9 @@ static inline int lora_send(const struct device *dev,
  *       the LoRa modem until the transmission completes.
  * @note When cad.mode is LORA_CAD_MODE_LBT, performs CAD before transmitting.
  *       The signal result carries -EBUSY if the channel is busy.
+ * @note The signal result is negative if the transmission failed. A driver that
+ *       looks after how long it takes raises the signal with -ETIMEDOUT when
+ *       the radio does not end it. The native SX127x and SX126x drivers do.
  *
  * @param dev       LoRa device
  * @param data      Data to be sent
@@ -776,6 +780,11 @@ static inline int lora_recv(const struct device *dev, uint8_t *data,
  *
  * Reception is cancelled by calling this function again with @p cb = NULL.
  * This can be done within the callback handler.
+ *
+ * The reception goes on until it is cancelled. The native SX127x and SX126x
+ * drivers keep it up when the radio fails or resets itself: they reset it,
+ * configure it as before and receive again, and try that until it works. This is
+ * not reported. The packets that arrive meanwhile are lost.
  *
  * @param dev Modem to receive data on.
  * @param cb Callback to run on receiving data. If NULL, any pending
@@ -861,6 +870,7 @@ static inline int lora_cad_async(const struct device *dev, lora_cad_cb cb,
  * @param rssi Sampled level in dBm
  * @return 0 on success
  * @return -EBUSY if the modem is in use
+ * @return -EIO if the radio has failed and the driver is yet to resume the reception
  * @return -ENOSYS if the operation is not supported by the driver
  * @return negative on other errors
  */

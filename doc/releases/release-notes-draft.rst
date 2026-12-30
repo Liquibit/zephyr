@@ -144,6 +144,11 @@ Libraries / Subsystems
     both, the native SX126x driver the length; the other drivers ignore them. The native SX126x
     driver limits the length to less than the sync word, and turns the detector off for a sync
     word of 1 byte.
+  * The native SX127x and SX126x drivers recover from a radio that fails or resets itself. A
+    transmission that does not end is aborted with ``-ETIMEDOUT``. The limit follows from its time
+    on air, and no longer cuts slow packets. An asynchronous reception is resumed after a
+    reset of the radio, and checked every
+    :kconfig:option:`CONFIG_LORA_NATIVE_RADIO_RX_CHECK_PERIOD` seconds.
   * An SX1262 emulator (:kconfig:option:`CONFIG_LORA_SX126X_EMUL`) lets the native SX126x driver
     run on :zephyr:board:`native_sim`.
 

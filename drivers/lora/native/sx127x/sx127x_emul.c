@@ -114,6 +114,7 @@ LOG_MODULE_REGISTER(sx127x_emul, CONFIG_LORA_SX127X_EMUL_LOG_LEVEL);
 #define OPMODE_LONGRANGE       BIT(7)
 #define OPMODE_MODE_MASK       GENMASK(2, 0)
 #define RXCONFIG_RESTART_MASK  (BIT(6) | BIT(5))
+#define RXCONFIG_PREAMBLE_TRIG (BIT(2) | BIT(1))
 #define PREAMBLEDETECT_ON      BIT(7)
 #define PREAMBLEDETECT_SIZE    GENMASK(6, 5)
 #define SYNCCONFIG_AUTORESTART GENMASK(7, 6)
@@ -1931,6 +1932,14 @@ static uint8_t reg_read(struct sx127x_emul_data *data, uint8_t addr)
 	}
 
 	switch (addr) {
+	case REG_OPMODE:
+		val = data->regs[REG_OPMODE];
+		/* A receiver started by the preamble detector has yet to start, as on an SX1276 */
+		if (get_mode(data) == SX127X_EMUL_MODE_RX && data->rx_state == RX_PREAMBLE &&
+		    (data->regs[REG_RXCONFIG] & RXCONFIG_PREAMBLE_TRIG) != 0U) {
+			val = (val & ~OPMODE_MODE_MASK) | SX127X_EMUL_MODE_FSRX;
+		}
+		return val;
 	case REG_FIFO:
 		val = fifo_pop(data);
 		if (data->fifo_count == 0U && (data->flags2 & IRQ2_PAYLOAD_READY) != 0U) {

@@ -36,6 +36,15 @@ int sx126x_set_gfsk_packet_params(const struct device *dev,
 				  const struct lora_modem_config_gfsk *gfsk, uint8_t payload_len,
 				  bool rx);
 
+/**
+ * @brief Apply a GFSK configuration that was accepted before
+ *
+ * @param dev LoRa device
+ * @param cfg Configuration, a struct lora_modem_config_gfsk
+ * @return 0 on success, negative on error
+ */
+int sx126x_apply_gfsk_config(const struct device *dev, const void *cfg);
+
 /** @brief Set up the state of the packets, once at boot */
 void sx126x_gfsk_init(const struct device *dev);
 
@@ -49,6 +58,9 @@ void sx126x_gfsk_stop(const struct device *dev);
 /** @brief Undo what a packet set in the radio for itself, the radio being in standby */
 int sx126x_gfsk_clean_up(const struct device *dev);
 
+/** @brief Forget the packet on air and what it set in the radio, which is about to be reset */
+void sx126x_gfsk_forget(const struct device *dev);
+
 /** @brief The radio has lost the registers its sleep mode does not retain */
 void sx126x_gfsk_sleep(const struct device *dev);
 
@@ -57,6 +69,7 @@ void sx126x_gfsk_sleep(const struct device *dev);
  * They have the meaning of their counterparts in struct lora_radio_ops.
  */
 int sx126x_gfsk_tx_start(const struct device *dev, const uint8_t *buf, uint32_t len);
+uint32_t sx126x_gfsk_tx_loaded(const struct device *dev);
 int sx126x_gfsk_rx_start(const struct device *dev);
 int sx126x_gfsk_rx_read(const struct device *dev, uint8_t *buf, uint8_t size, int16_t *rssi,
 			int8_t *snr);

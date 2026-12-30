@@ -20,6 +20,7 @@
 #define SX127X_REG_OCP         0x0BU
 #define SX127X_REG_LNA         0x0CU
 #define SX127X_REG_DIO_MAPPING 0x40U
+#define SX127X_REG_DIO_MAP_2   0x41U
 #define SX127X_REG_VERSION     0x42U
 #define SX127X_REG_PA_DAC      0x4DU
 
@@ -77,7 +78,9 @@
 #define SX127X_OPMODE_SLEEP      0x00U
 #define SX127X_OPMODE_STANDBY    0x01U
 #define SX127X_OPMODE_TX         0x03U
+#define SX127X_OPMODE_FSRX       0x04U
 #define SX127X_OPMODE_RX         0x05U
+#define SX127X_OPMODE_MODE_MASK  0x07U
 
 /* RegPaConfig, RegPaDac, RegOcp */
 #define SX127X_PA_CONFIG_PA_BOOST     BIT(7)
@@ -104,6 +107,12 @@
 #define SX127X_DIO_MAPPING_FSK   0x00U
 #define SX127X_DIO_MAPPING_LR_RX 0x00U
 #define SX127X_DIO_MAPPING_LR_TX 0x40U
+
+/*
+ * Selects the preamble as the event DIO4 signals, if DIO4 were mapped to it: without effect, as the
+ * driver leaves the mapping of DIO4 at its reset value. Clear after a reset of the chip.
+ */
+#define SX127X_DIO_MAPPING_2_MARKER 0x01U
 
 /* RegRxConfig: AGC on, receiver triggered by the preamble detector */
 #define SX127X_RX_CONFIG_AGC_PREAMBLE 0x0EU

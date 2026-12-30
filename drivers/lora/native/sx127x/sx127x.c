@@ -671,10 +671,33 @@ static int sx127x_lora_config(const struct device *dev, const struct lora_modem_
 	return lora_radio_configure(dev, sx127x_lora_apply, config);
 }
 
+/*
+ * Fail if the chip has reset itself, after a dip of its supply for instance: its registers are then
+ * not the ones the driver has written. The marker is only written after a reset by the driver, so
+ * no later write can hide a reset.
+ */
+static int sx127x_check_reset(const struct device *dev)
+{
+	uint8_t mapping;
+	int ret;
+
+	ret = sx127x_read_reg(dev, SX127X_REG_DIO_MAP_2, &mapping);
+	if (ret < 0) {
+		return ret;
+	}
+
+	return (mapping == SX127X_DIO_MAPPING_2_MARKER) ? 0 : -EIO;
+}
+
 static int sx127x_wake(const struct device *dev, enum lora_radio_op op)
 {
 	struct sx127x_data *data = dev->data;
 	int ret;
+
+	ret = sx127x_check_reset(dev);
+	if (ret < 0) {
+		return ret;
+	}
 
 	if (IS_ENABLED(CONFIG_LORA_SX127X_NATIVE_SLEEP)) {
 		/*
@@ -734,6 +757,81 @@ static int sx127x_standby(const struct device *dev)
 	return sx127x_set_mode(dev, SX127X_OPMODE_STANDBY);
 }
 
+/* Set the radio as it was configured last */
+static int sx127x_restore_config(const struct device *dev)
+{
+	struct sx127x_data *data = dev->data;
+
+	if (IS_ENABLED(CONFIG_LORA_GFSK) && data->gfsk) {
+		return sx127x_gfsk_apply(dev, &data->gfsk_config);
+	}
+
+	return sx127x_lora_apply(dev, &data->config);
+}
+
+/* Reset the chip and check that it answers. Leaves it in standby. */
+static int sx127x_reset(const struct device *dev)
+{
+	const struct sx127x_config *config = dev->config;
+	struct sx127x_data *data = dev->data;
+	uint8_t version;
+	int ret;
+
+	/* The chip needs its clock to come out of reset */
+	sx127x_set_tcxo(dev, true);
+
+	(void)gpio_pin_set_dt(&config->reset, 1);
+	k_msleep(SX127X_RESET_PULSE_MS);
+	(void)gpio_pin_set_dt(&config->reset, 0);
+	k_msleep(SX127X_RESET_WAIT_MS);
+
+	/* The FSK modem is selected out of reset, and the registers have their reset values */
+	data->lora_modem = false;
+	data->carrier_valid = false;
+	data->cal_freq = 0U;
+	data->gfsk_regs_valid = false;
+	data->lora_regs_valid = false;
+	data->woken = false;
+	data->fsk.active = false;
+
+	ret = sx127x_read_reg(dev, SX127X_REG_VERSION, &version);
+	if (ret < 0) {
+		LOG_ERR("SPI access failed: %d", ret);
+		return ret;
+	}
+
+	if (version != SX127X_VERSION_SX1276) {
+		LOG_ERR("Unexpected version 0x%02x", version);
+		return -ENODEV;
+	}
+
+	return sx127x_write_reg(dev, SX127X_REG_DIO_MAP_2, SX127X_DIO_MAPPING_2_MARKER);
+}
+
+static int sx127x_recover(const struct device *dev)
+{
+	struct sx127x_data *data = dev->data;
+	int ret;
+
+	sx127x_set_rf_path(dev, false, false);
+	(void)sx127x_set_irq(dev, false);
+
+	ret = sx127x_reset(dev);
+	if (ret < 0) {
+		return ret;
+	}
+
+	data->awake = true;
+	if (data->common.configured) {
+		ret = sx127x_restore_config(dev);
+		if (ret < 0) {
+			return ret;
+		}
+	}
+
+	return sx127x_set_irq(dev, true);
+}
+
 static int sx127x_stop(const struct device *dev, enum lora_radio_op op)
 {
 	struct sx127x_data *data = dev->data;
@@ -748,11 +846,7 @@ static int sx127x_stop(const struct device *dev, enum lora_radio_op op)
 
 	/* The continuous wave left the FSK modem set up for it, with the interrupts off */
 	if (data->has_config) {
-		if (IS_ENABLED(CONFIG_LORA_GFSK) && data->gfsk) {
-			ret = sx127x_gfsk_apply(dev, &data->gfsk_config);
-		} else {
-			ret = sx127x_lora_apply(dev, &data->config);
-		}
+		ret = sx127x_restore_config(dev);
 	}
 
 	err = sx127x_set_irq(dev, true);
@@ -871,6 +965,13 @@ static int sx127x_tx_start(const struct device *dev, const uint8_t *buf, uint32_
 	return sx127x_set_mode(dev, SX127X_OPMODE_TX);
 }
 
+static uint32_t sx127x_tx_loaded(const struct device *dev)
+{
+	struct sx127x_data *data = dev->data;
+
+	return (IS_ENABLED(CONFIG_LORA_GFSK) && data->gfsk) ? sx127x_gfsk_tx_loaded(dev) : 0U;
+}
+
 static int sx127x_rx_prepare(const struct device *dev)
 {
 	struct sx127x_data *data = dev->data;
@@ -947,6 +1048,43 @@ static int sx127x_rx_start(const struct device *dev, uint32_t timeout_ms)
 	}
 
 	return sx127x_set_mode_rx(dev);
+}
+
+/*
+ * A chip that has reset itself while it received is in standby, and one that does not answer reads
+ * as 0x00 or 0xFF. One that did so just before it was told to receive does receive, but without its
+ * configuration.
+ */
+static int sx127x_rx_check(const struct device *dev)
+{
+	struct sx127x_data *data = dev->data;
+	uint8_t opmode;
+	uint8_t mode;
+	int ret;
+
+	ret = sx127x_check_reset(dev);
+	if (ret < 0) {
+		return ret;
+	}
+
+	ret = sx127x_read_reg(dev, SX127X_REG_OPMODE, &opmode);
+	if (ret < 0) {
+		return ret;
+	}
+
+	mode = opmode & (SX127X_OPMODE_LONG_RANGE | SX127X_OPMODE_MODE_MASK);
+
+	/* With the FSK modem, a receiver that waits for a preamble reads as frequency synthesis */
+	if (!data->lora_modem && mode == SX127X_OPMODE_FSRX) {
+		return 0;
+	}
+
+	if (mode != ((data->lora_modem ? SX127X_OPMODE_LONG_RANGE : 0U) | SX127X_OPMODE_RX)) {
+		LOG_DBG("Not receiving: mode 0x%02x", opmode);
+		return -EIO;
+	}
+
+	return 0;
 }
 
 static int sx127x_rx_duty_cycle_start(const struct device *dev, uint32_t rx_ms, uint32_t sleep_ms)
@@ -1175,12 +1313,15 @@ static const struct lora_radio_ops sx127x_radio_ops = {
 	.sleep = sx127x_sleep,
 	.standby = sx127x_standby,
 	.stop = sx127x_stop,
+	.recover = sx127x_recover,
 	.irq_get = sx127x_irq_get,
 	.irq_rearm = sx127x_irq_rearm,
 	.tx_check = sx127x_tx_check,
 	.tx_start = sx127x_tx_start,
+	.tx_loaded = sx127x_tx_loaded,
 	.rx_prepare = sx127x_rx_prepare,
 	.rx_start = sx127x_rx_start,
+	.rx_check = sx127x_rx_check,
 	.rx_duty_cycle_start = sx127x_rx_duty_cycle_start,
 	.rx_read = sx127x_rx_read,
 	.cw_start = sx127x_cw_start,
@@ -1278,7 +1419,6 @@ static int sx127x_init(const struct device *dev)
 {
 	const struct sx127x_config *config = dev->config;
 	struct sx127x_data *data = dev->data;
-	uint8_t version;
 	int ret;
 
 	lora_radio_init(dev);
@@ -1295,32 +1435,16 @@ static int sx127x_init(const struct device *dev)
 		return ret;
 	}
 
-	/* The chip needs its clock to come out of reset */
-	sx127x_set_tcxo(dev, true);
-
-	(void)gpio_pin_set_dt(&config->reset, 1);
-	k_msleep(SX127X_RESET_PULSE_MS);
-	(void)gpio_pin_set_dt(&config->reset, 0);
-	k_msleep(SX127X_RESET_WAIT_MS);
-
-	ret = sx127x_read_reg(dev, SX127X_REG_VERSION, &version);
-	if (ret < 0) {
-		LOG_ERR("SPI access failed: %d", ret);
-		return ret;
+	ret = sx127x_reset(dev);
+	if (ret == 0) {
+		/* At rest until lora_config() wakes the radio */
+		ret = sx127x_sleep(dev);
 	}
 
-	if (version != SX127X_VERSION_SX1276) {
-		LOG_ERR("Unexpected version 0x%02x", version);
-		return -ENODEV;
-	}
-
-	/* The FSK modem is selected out of reset */
-	data->lora_modem = false;
-
-	/* At rest until lora_config() wakes the radio */
-	ret = sx127x_sleep(dev);
 	if (ret < 0) {
-		LOG_ERR("Initial sleep failed: %d", ret);
+		LOG_ERR("Chip init failed: %d", ret);
+		/* Another attempt switches it on again: device_init() can be called once more */
+		sx127x_set_tcxo(dev, false);
 		return ret;
 	}
 

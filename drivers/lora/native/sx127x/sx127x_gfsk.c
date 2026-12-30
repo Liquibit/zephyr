@@ -474,6 +474,7 @@ int sx127x_gfsk_tx_start(const struct device *dev, const uint8_t *buf, uint32_t 
 		xfer->len += (uint16_t)ret;
 	}
 
+	xfer->loaded = xfer->len;
 	xfer->pos = MIN(xfer->len, SX127X_FIFO_SIZE);
 
 	ret = sx127x_write_reg(dev, SX127X_REG_DIO_MAPPING, SX127X_DIO_MAPPING_FSK);
@@ -520,6 +521,13 @@ int sx127x_gfsk_tx_start(const struct device *dev, const uint8_t *buf, uint32_t 
 	}
 
 	return ret;
+}
+
+uint32_t sx127x_gfsk_tx_loaded(const struct device *dev)
+{
+	struct sx127x_data *data = dev->data;
+
+	return data->fsk.loaded;
 }
 
 int sx127x_gfsk_rx_prepare(const struct device *dev)
@@ -903,6 +911,7 @@ static int sx127x_gfsk_tx_irq(const struct device *dev, uint8_t flags, uint32_t 
 
 			xfer->pos = 0U;
 			xfer->len = (uint16_t)ret;
+			xfer->loaded += (uint32_t)ret;
 		}
 
 		len = (uint16_t)MIN(SX127X_GFSK_CHUNK, xfer->len - xfer->pos);

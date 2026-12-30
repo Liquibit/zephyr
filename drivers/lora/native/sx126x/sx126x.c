@@ -208,21 +208,61 @@ static int sx126x_validate_config(const struct device *dev, const struct lora_mo
 	return 0;
 }
 
+/* Whether the crystal or TCXO has failed to start: 1 if so, 0 if not */
+static int sx126x_xosc_failed(const struct device *dev)
+{
+	uint8_t buf[2];
+	int ret;
+
+	ret = sx126x_hal_read_cmd(dev, SX126X_CMD_GET_DEVICE_ERRORS, buf, sizeof(buf));
+	if (ret < 0) {
+		return ret;
+	}
+
+	return (sys_get_be16(buf) & SX126X_DEVICE_ERROR_XOSC_START) != 0U;
+}
+
+/*
+ * Fail if a TCXO the radio has just started does not run. The radio only notes that, and then
+ * neither sends nor receives. An error left by an earlier start has been cleared at the wake-up.
+ */
+static int sx126x_check_tcxo(const struct device *dev)
+{
+	const struct sx126x_hal_config *config = dev->config;
+	int ret;
+
+	if (!config->dio3_tcxo_enable) {
+		return 0;
+	}
+
+	ret = sx126x_xosc_failed(dev);
+	if (ret > 0) {
+		LOG_ERR("TCXO does not start");
+		return -EIO;
+	}
+
+	return ret;
+}
+
 static int sx126x_set_standby(const struct device *dev, uint8_t mode)
 {
 	const struct sx126x_hal_config *config = dev->config;
 	struct sx126x_data *data = dev->data;
+	bool start = (mode == SX126X_STANDBY_XOSC) && (data->chip_mode == SX126X_CHIP_STANDBY_RC);
 	uint32_t busy_ms = 0U;
 	int ret;
 
 	/* The radio gives a TCXO that is off the start-up time it is configured with */
-	if ((mode == SX126X_STANDBY_XOSC) && (data->chip_mode == SX126X_CHIP_STANDBY_RC) &&
-	    config->dio3_tcxo_enable) {
+	if (start && config->dio3_tcxo_enable) {
 		busy_ms = config->tcxo_startup_delay_ms;
 	}
 
 	data->chip_mode = SX126X_CHIP_OTHER;
 	ret = sx126x_hal_write_cmd_busy(dev, SX126X_CMD_SET_STANDBY, &mode, 1, busy_ms);
+	if (ret == 0 && start) {
+		ret = sx126x_check_tcxo(dev);
+	}
+
 	if (ret == 0) {
 		data->chip_mode = (mode == SX126X_STANDBY_XOSC) ? SX126X_CHIP_STANDBY_XOSC
 								: SX126X_CHIP_STANDBY_RC;
@@ -550,16 +590,19 @@ int sx126x_set_rx_gain(const struct device *dev, bool boosted)
 	return ret;
 }
 
-/* Transmit, without limit when timeout_ms is 0 */
-int sx126x_set_tx(const struct device *dev, uint32_t timeout_ms)
+/* Transmit. The operation layer looks after how long that takes, not a timeout of the radio. */
+int sx126x_set_tx(const struct device *dev)
 {
 	struct sx126x_data *data = dev->data;
-	uint32_t timeout = SX126X_MS_TO_TIMEOUT(timeout_ms);
+	bool start = (data->chip_mode == SX126X_CHIP_STANDBY_RC);
 	uint8_t buf[3];
+	int ret;
 
 	data->chip_mode = SX126X_CHIP_OTHER;
-	sys_put_be24(timeout, buf);
-	return sx126x_hal_write_cmd(dev, SX126X_CMD_SET_TX, buf, 3);
+	sys_put_be24(SX126X_TX_TIMEOUT_NONE, buf);
+	ret = sx126x_hal_write_cmd(dev, SX126X_CMD_SET_TX, buf, 3);
+
+	return (ret == 0 && start) ? sx126x_check_tcxo(dev) : ret;
 }
 
 static int sx126x_set_stop_timer_on_preamble(const struct device *dev,
@@ -740,6 +783,10 @@ static int sx126x_add_reg_to_retention(const struct device *dev, uint16_t addr)
 	}
 
 	n = buf[0];
+	if (n > SX126X_MAX_RETENTION_REGS) {
+		LOG_ERR("Invalid retention list");
+		return -EIO;
+	}
 
 	for (uint8_t i = 0; i < n; i++) {
 		if (sys_get_be16(&buf[1 + 2 * i]) == addr) {
@@ -765,20 +812,6 @@ static int sx126x_clear_device_errors(const struct device *dev)
 	return sx126x_hal_write_cmd(dev, SX126X_CMD_CLR_DEVICE_ERRORS, buf, sizeof(buf));
 }
 
-/* Whether the crystal or TCXO has failed to start: 1 if so, 0 if not */
-static int sx126x_xosc_failed(const struct device *dev)
-{
-	uint8_t buf[2];
-	int ret;
-
-	ret = sx126x_hal_read_cmd(dev, SX126X_CMD_GET_DEVICE_ERRORS, buf, sizeof(buf));
-	if (ret < 0) {
-		return ret;
-	}
-
-	return (sys_get_be16(buf) & SX126X_DEVICE_ERROR_XOSC_START) != 0U;
-}
-
 static int sx126x_chip_init(const struct device *dev)
 {
 	const struct sx126x_hal_config *config = dev->config;
@@ -794,6 +827,9 @@ static int sx126x_chip_init(const struct device *dev)
 		LOG_ERR("Reset failed: %d", ret);
 		return ret;
 	}
+
+	/* From here on there is a radio to put to sleep again, whatever fails */
+	data->awake = true;
 
 	/* Set standby mode */
 	ret = sx126x_set_standby(dev, SX126X_STANDBY_RC);
@@ -1081,6 +1117,24 @@ static int sx126x_restore_after_sleep(const struct device *dev)
 	return ret;
 }
 
+/*
+ * Fail if the chip has reset itself, after a dip of its supply for instance: it has then lost its
+ * settings. The retention list, empty after a reset, is only filled by the initialization, so no
+ * later write can hide a reset.
+ */
+static int sx126x_check_reset(const struct device *dev)
+{
+	uint8_t count;
+	int ret;
+
+	ret = sx126x_hal_read_regs(dev, SX126X_REG_RETENTION_LIST, &count, 1);
+	if (ret < 0) {
+		return ret;
+	}
+
+	return (count == SX126X_MAX_RETENTION_REGS) ? 0 : -EIO;
+}
+
 /* Wake the chip up and get it ready for commands */
 static int sx126x_wake_chip(const struct device *dev)
 {
@@ -1101,6 +1155,11 @@ static int sx126x_wake_chip(const struct device *dev)
 	}
 
 	data->chip_mode = SX126X_CHIP_STANDBY_RC;
+
+	ret = sx126x_check_reset(dev);
+	if (ret < 0) {
+		return ret;
+	}
 
 	ret = sx126x_restore_after_sleep(dev);
 	if (ret < 0) {
@@ -1126,6 +1185,11 @@ static int sx126x_wake(const struct device *dev, enum lora_radio_op op)
 	if (data->awake) {
 		/* Left off by the interrupt that ended the operation before this one */
 		sx126x_hal_dio1_irq_enable(dev);
+
+		ret = sx126x_check_reset(dev);
+		if (ret < 0) {
+			return ret;
+		}
 
 		return data->slept ? sx126x_restore_after_sleep(dev) : 0;
 	}
@@ -1354,8 +1418,8 @@ static int sx126x_apply_lora_config(const struct device *dev, const void *cfg)
 	bool ldro;
 	int ret;
 
-	/* Store configuration */
-	memcpy(&data->config, config, sizeof(*config));
+	/* Store configuration. It is the stored one when the radio is recovered. */
+	data->config = *config;
 
 	/*
 	 * SX126x requires a minimum preamble length of 12 symbols for SF5
@@ -1422,6 +1486,40 @@ static int sx126x_apply_lora_config(const struct device *dev, const void *cfg)
 		config->coding_rate, config->tx_power);
 
 	return ret;
+}
+
+static int sx126x_recover(const struct device *dev)
+{
+	struct sx126x_data *data = dev->data;
+	int ret;
+
+	(void)sx126x_hal_set_dio1_callback(dev, NULL);
+	if (IS_ENABLED(CONFIG_LORA_GFSK)) {
+		sx126x_gfsk_forget(dev);
+	}
+
+	sx126x_set_rf_path(dev, false, false);
+	data->awake = false;
+	data->chip_mode = SX126X_CHIP_OTHER;
+
+	ret = sx126x_chip_init(dev);
+	if (ret < 0) {
+		return ret;
+	}
+
+	data->slept = false;
+	data->cal_due = false;
+
+	/* Its settings are not known after the reset, so all of them are written */
+	if (data->common.configured) {
+		ret = SX126X_IS_GFSK(data) ? sx126x_apply_gfsk_config(dev, &data->gfsk_config)
+					   : sx126x_apply_lora_config(dev, &data->config);
+		if (ret < 0) {
+			return ret;
+		}
+	}
+
+	return sx126x_hal_set_dio1_callback(dev, lora_radio_irq);
 }
 
 static int sx126x_lora_config(const struct device *dev, const struct lora_modem_config *config)
@@ -1495,8 +1593,7 @@ static int sx126x_send_packet(const struct device *dev, const uint8_t *data_buf,
 	/* Enable antenna and set TX path */
 	sx126x_set_rf_path(dev, true, true);
 
-	/* Start transmission with 10 second timeout */
-	return sx126x_set_tx(dev, SX126X_TX_TIMEOUT_MS);
+	return sx126x_set_tx(dev);
 }
 
 /* Set the radio up for the receptions that follow */
@@ -1536,6 +1633,41 @@ static int sx126x_rx_start(const struct device *dev, uint32_t timeout_ms)
 	}
 
 	return sx126x_set_rx(dev, timeout_ms);
+}
+
+/*
+ * The radio leaves the receive mode when it resets itself, or when its clock fails. One that has
+ * reset itself just before it was told to receive does receive, but without its settings.
+ */
+static int sx126x_rx_check(const struct device *dev)
+{
+	uint8_t status;
+	int ret;
+
+	ret = sx126x_check_reset(dev);
+	if (ret < 0) {
+		return ret;
+	}
+
+	ret = sx126x_hal_get_status(dev, &status);
+	if (ret < 0) {
+		return ret;
+	}
+
+	if ((status & SX126X_STATUS_CHIP_MODE_MASK) !=
+	    (SX126X_CHIP_MODE_RX << SX126X_STATUS_CHIP_MODE_SHIFT)) {
+		LOG_DBG("Not receiving: status 0x%02x", status);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static uint32_t sx126x_tx_loaded(const struct device *dev)
+{
+	struct sx126x_data *data = dev->data;
+
+	return SX126X_GFSK_OWN_LEN(data) ? sx126x_gfsk_tx_loaded(dev) : 0U;
 }
 
 static uint32_t sx126x_airtime(const struct device *dev, uint32_t data_len)
@@ -1652,12 +1784,15 @@ static const struct lora_radio_ops sx126x_radio_ops = {
 	.sleep = sx126x_sleep,
 	.standby = sx126x_standby,
 	.stop = sx126x_stop,
+	.recover = sx126x_recover,
 	.irq_get = sx126x_get_and_clear_irq,
 	.irq_rearm = sx126x_hal_dio1_irq_enable,
 	.tx_check = sx126x_tx_check,
 	.tx_start = sx126x_send_packet,
+	.tx_loaded = sx126x_tx_loaded,
 	.rx_prepare = sx126x_rx_prepare,
 	.rx_start = sx126x_rx_start,
+	.rx_check = sx126x_rx_check,
 	.rx_duty_cycle_start = sx126x_set_rx_duty_cycle,
 	.rx_read = sx126x_read_packet,
 	.cw_start = sx126x_start_cw,
@@ -1700,7 +1835,6 @@ static int sx126x_pm_action(const struct device *dev,
 
 static int sx126x_init(const struct device *dev)
 {
-	struct sx126x_data *data = dev->data;
 	int ret;
 
 	/* Initialize data structures */
@@ -1729,8 +1863,6 @@ static int sx126x_init(const struct device *dev)
 		LOG_ERR("Chip init failed: %d", ret);
 		return ret;
 	}
-
-	data->awake = true;
 
 	/*
 	 * Place the radio into sleep mode upon boot.

@@ -16,6 +16,10 @@ tests:
   drivers.lora.native.sx126x.no_sleep:
     extra_configs:
       - CONFIG_LORA_SX126X_NATIVE_SLEEP=n
+  # A crystal in place of the TCXO, which does not start once the radio has reset itself
+  drivers.lora.native.sx126x.crystal:
+    extra_args:
+      - EXTRA_DTC_OVERLAY_FILE="crystal.overlay"
   # The default: the radio is not taken to accept a new length during a transmission
   drivers.lora.native.sx126x.no_long_tx:
     extra_configs:

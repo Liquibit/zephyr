@@ -13,9 +13,6 @@
 #include "sx126x_hal.h"
 #include "sx126x_regs.h"
 
-/* Longest transmission the radio may make, unless it goes on for as long as there is data */
-#define SX126X_TX_TIMEOUT_MS 10000U
-
 /* Standby mode the chip is known to be in */
 enum sx126x_chip_mode {
 	/* Receiving, sending, asleep, or not known */
@@ -138,7 +135,7 @@ int sx126x_config_carrier(const struct device *dev, uint32_t frequency, int8_t t
 
 /* Go to a standby mode, unless the chip is in it already */
 int sx126x_ensure_standby(const struct device *dev, uint8_t mode);
-int sx126x_set_tx(const struct device *dev, uint32_t timeout_ms);
+int sx126x_set_tx(const struct device *dev);
 int sx126x_set_rx(const struct device *dev, uint32_t timeout_ms);
 int sx126x_clear_irq_status(const struct device *dev, uint16_t mask);
 int sx126x_get_rssi_inst(const struct device *dev, int16_t *rssi);

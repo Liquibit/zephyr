@@ -98,7 +98,10 @@ extern "C" {
 #define SX126X_EMUL_FAULT_SLEEP_ACCESS      BIT(1)
 /** Fault: the transfer waking the chip held NSS low for less than 20 us. The chip wakes. */
 #define SX126X_EMUL_FAULT_SHORT_WAKE        BIT(2)
-/** Fault: unknown, truncated or, in the state the chip is in, invalid command, ignored. */
+/**
+ * Fault: unknown, truncated or, in the state the chip is in, invalid command. Ignored, except that
+ * a chip without its settings does listen, and hears nothing.
+ */
 #define SX126X_EMUL_FAULT_COMMAND           BIT(3)
 /**
  * Fault: the infinite sequence bit was still set when an operation was started or the chip put
@@ -404,8 +407,8 @@ void sx126x_emul_fail_transfer(const struct emul *target, enum sx126x_emul_trans
  * @brief Put the emulated chip in its power-on reset state.
  *
  * An ongoing transmission is aborted. Carriers on air, recorded commands and faults are not
- * affected. The GPIO emulator does not report changes of its outputs, so the reset line of the
- * chip has no effect.
+ * affected. The emulator does not follow the reset line of the chip: a test calls this function
+ * when the line changes.
  *
  * @param target Emulator instance.
  */

@@ -14,10 +14,16 @@
 
 /*
  * The radio is woken when an operation claims it and put to rest when the
- * operation ends. An operation the radio refuses to start, or a reception it
- * fails to resume, ends at once. A call that finds the radio claimed returns
- * -EBUSY, except during a configuration: that one holds the lock for as long
- * as it runs, so the call waits for it and is checked against what it set.
+ * operation ends. An operation the radio refuses to start ends at once. A
+ * call that finds the radio claimed returns -EBUSY, except during a
+ * configuration: that one holds the lock for as long as it runs, so the call
+ * waits for it and is checked against what it set.
+ *
+ * No operation depends on the radio to work for its end. A transmission is
+ * aborted when it lasts longer than its time on air allows. A radio that fails,
+ * or that is found in another state than the driver has put it in, is reset and
+ * configured again. An asynchronous reception without limit survives that: it is
+ * tried again until it runs or the caller stops it.
  */
 
 /* What the radio is claimed for */
@@ -58,6 +64,13 @@ struct lora_radio_ops {
 	 */
 	int (*stop)(const struct device *dev, enum lora_radio_op op);
 
+	/*
+	 * Reset the radio and set it up as at boot, then as it is configured if
+	 * lora_radio_data.configured is set. Leaves it as wake() does. Whatever the radio was
+	 * doing is over, and nothing the driver knows of its settings may be relied on.
+	 */
+	int (*recover)(const struct device *dev);
+
 	/* Read and clear the pending interrupts */
 	int (*irq_get)(const struct device *dev, uint32_t *irq);
 	/* Let the next interrupt through */
@@ -66,11 +79,21 @@ struct lora_radio_ops {
 	/* Optional. Whether the radio can send len bytes as it is configured. */
 	int (*tx_check)(const struct device *dev, uint32_t len);
 	int (*tx_start)(const struct device *dev, const uint8_t *buf, uint32_t len);
+	/*
+	 * Optional. Bytes of the packet being sent that were loaded so far, when there can be
+	 * more than tx_start() was given. The number grows for as long as the packet goes on.
+	 */
+	uint32_t (*tx_loaded)(const struct device *dev);
 
 	/* Set the radio up for the receptions that follow */
 	int (*rx_prepare)(const struct device *dev);
 	/* Listen for timeout_ms, without limit when 0 */
 	int (*rx_start)(const struct device *dev, uint32_t timeout_ms);
+	/*
+	 * Fail if the radio no longer listens as rx_start() has set it to. Asked for during a
+	 * plain reception only, in which a packet may be coming in.
+	 */
+	int (*rx_check)(const struct device *dev);
 	/* Listen for rx_ms, sleep for sleep_ms, and over again */
 	int (*rx_duty_cycle_start)(const struct device *dev, uint32_t rx_ms, uint32_t sleep_ms);
 	/* Read the packet behind an RX done interrupt. Returns its length. */
@@ -108,6 +131,11 @@ struct lora_radio_data {
 	bool keep_awake;
 	/* Interrupts of an ended operation are still to be cleared */
 	bool irq_stale;
+	/*
+	 * The radio has failed: it takes a reset before it is used again. During an operation,
+	 * the reception is down until the next attempt to resume it.
+	 */
+	bool failed;
 
 	struct lora_radio_waiter *waiter;
 
@@ -129,6 +157,14 @@ struct lora_radio_data {
 
 	/* Deferred work for interrupt handling */
 	struct k_work irq_work;
+
+	/* Looks after the operation in flight, not before check_at, and resets a failed radio */
+	struct k_work_delayable check_work;
+	k_timepoint_t check_at;
+	/* Bytes loaded of the packet being sent, as of the last check */
+	uint32_t tx_len;
+	/* Wait before the next attempt to resume a reception */
+	uint32_t retry_ms;
 };
 
 void lora_radio_init(const struct device *dev);

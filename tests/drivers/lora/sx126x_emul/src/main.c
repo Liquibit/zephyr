@@ -484,6 +484,12 @@ ZTEST(sx126x_emul, test_registers_and_buffer)
 	set_tx(0U);
 	zassert_equal(sx126x_emul_get_faults(radio), SX126X_EMUL_FAULT_COMMAND);
 	zassert_equal(sx126x_emul_get_mode(radio), SX126X_EMUL_MODE_STDBY_RC);
+	sx126x_emul_clear_faults(radio);
+
+	/* Listens without its settings */
+	COMMAND(CMD_SET_RX, 0xFFU, 0xFFU, 0xFFU);
+	zassert_equal(sx126x_emul_get_faults(radio), SX126X_EMUL_FAULT_COMMAND);
+	zassert_equal(sx126x_emul_get_mode(radio), SX126X_EMUL_MODE_RX);
 }
 
 ZTEST(sx126x_emul, test_recording)

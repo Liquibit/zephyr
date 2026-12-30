@@ -79,6 +79,9 @@ int sx126x_hal_write_cmd_busy(const struct device *dev, uint8_t opcode,
 int sx126x_hal_read_cmd(const struct device *dev, uint8_t opcode,
 			uint8_t *data, size_t len);
 
+/* Get the status byte, see SX126X_STATUS_CHIP_MODE_MASK */
+int sx126x_hal_get_status(const struct device *dev, uint8_t *status);
+
 int sx126x_hal_write_regs(const struct device *dev, uint16_t address,
 			  const uint8_t *data, size_t len);
 

@@ -219,6 +219,25 @@ int sx126x_hal_read_cmd(const struct device *dev, uint8_t opcode,
 	return 0;
 }
 
+int sx126x_hal_get_status(const struct device *dev, uint8_t *status)
+{
+	const struct sx126x_hal_config *config = dev->config;
+	uint8_t hdr[1] = { SX126X_CMD_GET_STATUS };
+	int ret;
+
+	ret = sx126x_hal_wait_busy(dev, SX126X_BUSY_DEFAULT_TIMEOUT);
+	if (ret < 0) {
+		return ret;
+	}
+
+	ret = spi_transfer(&config->spi, hdr, sizeof(hdr), status, 1, true);
+	if (ret < 0) {
+		LOG_ERR("SPI transceive failed: %d", ret);
+	}
+
+	return ret;
+}
+
 int sx126x_hal_write_regs(const struct device *dev, uint16_t address,
 			  const uint8_t *data, size_t len)
 {

@@ -15,6 +15,7 @@
 #include <zephyr/drivers/gpio/gpio_emul.h>
 #include <zephyr/drivers/lora.h>
 #include <zephyr/drivers/lora/sx127x_emul.h>
+#include <zephyr/drivers/spi_emul.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/crc.h>
@@ -37,6 +38,8 @@
 
 #define REG_OPMODE          0x01U
 #define REG_PA_CONFIG       0x09U
+/* In the first byte of a transfer that writes */
+#define REG_WRITE           0x80U
 #define REG_PA_RAMP         0x0AU
 #define REG_OCP             0x0BU
 #define REG_RX_BW           0x12U
@@ -64,6 +67,7 @@
 static const struct device *const lora_dev = DEVICE_DT_GET(LORA_NODE);
 static const struct emul *const radio = EMUL_DT_GET(LORA_NODE);
 
+static const struct gpio_dt_spec reset_pin = GPIO_DT_SPEC_GET(LORA_NODE, reset_gpios);
 static const struct gpio_dt_spec rfi = GPIO_DT_SPEC_GET(LORA_NODE, rfi_enable_gpios);
 static const struct gpio_dt_spec rfo = GPIO_DT_SPEC_GET(LORA_NODE, rfo_enable_gpios);
 static const struct gpio_dt_spec boost = GPIO_DT_SPEC_GET(LORA_NODE, pa_boost_enable_gpios);
@@ -368,9 +372,31 @@ static void async_cb(const struct device *dev, uint8_t *data, uint16_t size, int
 	k_sem_give(&async_sem);
 }
 
+/* The reset line of the chip, and how often the driver has pulled it */
+static struct gpio_callback reset_cb;
+static unsigned int resets;
+/* Whether the chip had its clock at the last one */
+static bool reset_clocked;
+
+static void reset_line(const struct device *port, struct gpio_callback *cb, gpio_port_pins_t pins)
+{
+	ARG_UNUSED(port);
+	ARG_UNUSED(cb);
+	ARG_UNUSED(pins);
+
+	if (gpio_emul_output_get_dt(&reset_pin) == 1) {
+		resets++;
+		reset_clocked = (tcxo.port == NULL) || (gpio_emul_output_get_dt(&tcxo) == 1);
+		sx127x_emul_reset(radio);
+	}
+}
+
 static void *suite_setup(void)
 {
 	zassert_true(device_is_ready(lora_dev), "LoRa device not ready");
+
+	gpio_init_callback(&reset_cb, reset_line, BIT(reset_pin.pin));
+	zassert_ok(gpio_add_callback_dt(&reset_pin, &reset_cb));
 
 	ARRAY_FOR_EACH_PTR(air, slot) {
 		k_timer_init(&slot->timer, air_expiry, NULL);
@@ -1957,6 +1983,280 @@ ZTEST(sx127x_power, test_cw)
 	zassert_equal(lora_test_cw(lora_dev, 50000000U, 10, 1), -EINVAL);
 }
 
+/* A radio that fails, and that the driver has to get to work again by itself */
+
+/* Until the driver has noticed that the radio no longer listens, and has set it up again */
+#define RX_CHECKED K_MSEC(CONFIG_LORA_NATIVE_RADIO_RX_CHECK_PERIOD * MSEC_PER_SEC + 100U)
+
+static void reset_radio(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	sx127x_emul_reset(radio);
+}
+
+static K_WORK_DELAYABLE_DEFINE(reset_work, reset_radio);
+
+/* Receive a packet, the receiver being on */
+static void check_received(bool lora)
+{
+	struct lora_modem_config config = lora_config_default();
+	struct lora_modem_config_gfsk gfsk = gfsk_config();
+	struct sx127x_emul_lora_params params = lora_params_of(&config);
+	static uint8_t frame[64];
+	uint8_t payload[20];
+
+	fill(payload, sizeof(payload), 0x35U);
+	atomic_set(&async_count, 0);
+	k_sem_reset(&async_sem);
+	if (lora) {
+		air_lora_at(0, 5, SOURCE, &params, payload, sizeof(payload), RSSI_DBM);
+	} else {
+		air_fsk_at(0, 5, frame, gfsk_frame(&gfsk, payload, sizeof(payload), true, frame));
+	}
+
+	zassert_ok(k_sem_take(&async_sem, K_MSEC(200)), "Not received");
+	zassert_equal(async_len[0], sizeof(payload));
+	zassert_mem_equal(async_data[0], payload, sizeof(payload));
+}
+
+static int configure(bool lora)
+{
+	struct lora_modem_config config = lora_config_default();
+	struct lora_modem_config_gfsk gfsk = gfsk_config();
+
+	return lora ? lora_config(lora_dev, &config) : lora_config_gfsk(lora_dev, &gfsk);
+}
+
+/* A radio that resets itself while it sends never tells that it is done */
+ZTEST(sx127x_recovery, test_tx_lost)
+{
+	struct k_poll_signal signal = K_POLL_SIGNAL_INITIALIZER(signal);
+	struct lora_modem_config_gfsk gfsk = gfsk_config();
+	uint8_t buf[60] = {0};
+	unsigned int signaled;
+	uint32_t airtime;
+	int result;
+
+	/* Slow enough for the packet, all of which is in the FIFO, to be on air at the reset */
+	gfsk.bitrate = 4800U;
+	gfsk.freq_deviation = 5000U;
+	gfsk.bandwidth = 25000U;
+
+	for (unsigned int i = 0U; i < 4U; i++) {
+		bool lora = (i / 2U) != 0U;
+
+		zassert_ok(lora_keep_awake(lora_dev, (i % 2U) != 0U));
+		zassert_ok(lora ? configure(true) : lora_config_gfsk(lora_dev, &gfsk));
+		airtime = lora_airtime(lora_dev, sizeof(buf));
+
+		k_poll_signal_reset(&signal);
+		zassert_ok(lora_send_async(lora_dev, buf, sizeof(buf), &signal));
+		k_msleep(20);
+		sx127x_emul_reset(radio);
+		k_msleep(airtime + airtime / 8U + 200U);
+		k_poll_signal_check(&signal, &signaled, &result);
+		zassert_true(signaled != 0U, "The transmission does not end");
+		zassert_equal(result, -ETIMEDOUT);
+
+		k_work_schedule(&reset_work, K_MSEC(20));
+		zassert_equal(lora_send(lora_dev, buf, sizeof(buf)), -ETIMEDOUT);
+
+		/* Configured as before */
+		k_sem_reset(&fsk_end);
+		k_sem_reset(&lora_sent);
+		zassert_ok(lora_send(lora_dev, buf, sizeof(buf)));
+		zassert_ok(k_sem_take(lora ? &lora_sent : &fsk_end, K_MSEC(100)));
+	}
+}
+
+/* A radio that resets itself while it listens receives nothing, and does not tell */
+ZTEST(sx127x_recovery, test_rx_reset)
+{
+	uint8_t buf[8];
+	int16_t rssi;
+
+	for (unsigned int i = 0U; i < 4U; i++) {
+		bool lora = (i / 2U) != 0U;
+
+		zassert_ok(lora_keep_awake(lora_dev, (i % 2U) != 0U));
+		zassert_ok(configure(lora));
+		zassert_ok(lora_recv_async(lora_dev, async_cb, NULL));
+		check_received(lora);
+
+		sx127x_emul_reset(radio);
+		k_sleep(RX_CHECKED);
+		check_received(lora);
+		zassert_ok(lora_rssi(lora_dev, &rssi));
+		zassert_ok(lora_recv_async(lora_dev, NULL, NULL));
+
+		/* The one who waits for a packet is told */
+		k_work_schedule(&reset_work, K_MSEC(100));
+		zassert_equal(lora_recv(lora_dev, buf, sizeof(buf), K_FOREVER, NULL, NULL), -EIO);
+	}
+}
+
+/* First byte of the transfer that finds the radio reset, and how many of these do not */
+static bool reset_armed;
+static uint8_t reset_at;
+static unsigned int reset_skip;
+
+static int reset_before_write(const struct emul *target, const struct spi_config *config,
+			      const struct spi_buf_set *tx_bufs, const struct spi_buf_set *rx_bufs)
+{
+	const uint8_t *header = tx_bufs->buffers[0].buf;
+
+	ARG_UNUSED(config);
+	ARG_UNUSED(rx_bufs);
+
+	if (reset_armed && header[0] == reset_at && reset_skip-- == 0U) {
+		reset_armed = false;
+		sx127x_emul_reset(target);
+	}
+
+	/* On to the emulator */
+	return -ENOSYS;
+}
+
+/* A radio that resets itself while it is set up for a reception listens with other settings */
+ZTEST(sx127x_recovery, test_reset_before_rx)
+{
+	static struct spi_emul_api resetting_bus = {.io = reset_before_write};
+	struct lora_modem_config_gfsk config = gfsk_config();
+	unsigned int before;
+
+	radio->bus.spi->mock_api = &resetting_bus;
+
+	/* Before each of the writes of the mode, the last of which starts the receiver */
+	for (unsigned int i = 0U; i < 12U; i++) {
+		bool lora = (i % 2U) != 0U;
+
+		zassert_ok(lora_keep_awake(lora_dev, (i / 2U) % 2U != 0U));
+		zassert_ok(configure(lora));
+		reset_skip = i / 4U;
+		reset_at = REG_WRITE | REG_OPMODE;
+		reset_armed = true;
+		zassert_ok(lora_recv_async(lora_dev, async_cb, NULL));
+		/* Fewer of them without sleep */
+		reset_armed = false;
+		k_sleep(RX_CHECKED);
+		check_received(lora);
+		zassert_ok(lora_recv_async(lora_dev, NULL, NULL));
+	}
+
+	/* Before the only setting that changes: it is as written afterwards, the others are not */
+	zassert_ok(configure(false));
+	config.tx_power--;
+	before = resets;
+	reset_skip = 0U;
+	reset_at = REG_WRITE | REG_PA_CONFIG;
+	reset_armed = true;
+	zassert_ok(lora_config_gfsk(lora_dev, &config));
+	zassert_false(reset_armed);
+	zassert_ok(lora_recv_async(lora_dev, async_cb, NULL));
+	zassert_equal(resets, before + 1U);
+	check_received(false);
+
+	radio->bus.spi->mock_api = NULL;
+}
+
+/* A radio that listens without hearing anything is left alone */
+ZTEST(sx127x_recovery, test_rx_check_harmless)
+{
+	for (unsigned int i = 0U; i < 4U; i++) {
+		bool lora = (i / 2U) != 0U;
+
+		zassert_ok(lora_keep_awake(lora_dev, (i % 2U) != 0U));
+		zassert_ok(configure(lora));
+		zassert_ok(lora_recv_async(lora_dev, async_cb, NULL));
+		k_msleep(1);
+
+		sx127x_emul_clear_write_counts(radio);
+		k_sleep(RX_CHECKED);
+		k_sleep(RX_CHECKED);
+		zassert_equal(sx127x_emul_get_write_count(radio, REG_OPMODE), 0U,
+			      "Reception started again");
+		check_received(lora);
+		zassert_ok(lora_recv_async(lora_dev, NULL, NULL));
+	}
+}
+
+static int fail_transfer(const struct emul *target, const struct spi_config *config,
+			 const struct spi_buf_set *tx_bufs, const struct spi_buf_set *rx_bufs)
+{
+	ARG_UNUSED(target);
+	ARG_UNUSED(config);
+	ARG_UNUSED(tx_bufs);
+	ARG_UNUSED(rx_bufs);
+
+	return -EIO;
+}
+
+/* A reception survives a bus that fails for a while, without a busy loop meanwhile */
+ZTEST(sx127x_recovery, test_rx_bus_failure)
+{
+	static struct spi_emul_api failing_bus = {.io = fail_transfer};
+	unsigned int before = resets;
+	int16_t rssi;
+
+	zassert_ok(configure(true));
+	zassert_ok(lora_recv_async(lora_dev, async_cb, NULL));
+	radio->bus.spi->mock_api = &failing_bus;
+	zassert_equal(lora_rssi(lora_dev, &rssi), -EIO);
+	k_sleep(K_SECONDS(5));
+	zassert_equal(lora_rssi(lora_dev, &rssi), -EIO);
+	zassert_between_inclusive(resets - before, 3U, 8U, "%u attempts", resets - before);
+
+	/* The driver waits no longer than that before it tries again */
+	radio->bus.spi->mock_api = NULL;
+	k_sleep(K_SECONDS(10));
+	check_received(true);
+}
+
+/* A radio that failed to initialize at boot can be initialized again */
+ZTEST(sx127x_recovery, test_init_again)
+{
+	static struct spi_emul_api failing_bus = {.io = fail_transfer};
+
+	lora_dev->state->initialized = false;
+	radio->bus.spi->mock_api = &failing_bus;
+	zassert_equal(device_init(lora_dev), -EIO);
+	zassert_false(device_is_ready(lora_dev));
+	check_tcxo(false);
+
+	radio->bus.spi->mock_api = NULL;
+	reset_clocked = false;
+	zassert_ok(device_init(lora_dev));
+	zassert_true(device_is_ready(lora_dev));
+	zassert_true(reset_clocked, "The chip needs its clock to come out of reset");
+
+	zassert_ok(configure(true));
+	zassert_ok(lora_recv_async(lora_dev, async_cb, NULL));
+	check_received(true);
+}
+
+/* A radio that has reset itself between two operations has lost its configuration */
+ZTEST(sx127x_recovery, test_reset_between)
+{
+	for (unsigned int i = 0U; i < 4U; i++) {
+		bool lora = (i / 2U) != 0U;
+
+		zassert_ok(lora_keep_awake(lora_dev, (i % 2U) != 0U));
+		zassert_ok(configure(lora));
+		sx127x_emul_reset(radio);
+		k_sem_reset(&fsk_end);
+		k_sem_reset(&lora_sent);
+		zassert_ok(lora_send(lora_dev, (uint8_t *)"after", 5U));
+		zassert_ok(k_sem_take(lora ? &lora_sent : &fsk_end, K_MSEC(100)));
+
+		sx127x_emul_reset(radio);
+		zassert_ok(lora_recv_async(lora_dev, async_cb, NULL));
+		check_received(lora);
+		zassert_ok(lora_recv_async(lora_dev, NULL, NULL));
+	}
+}
+
+ZTEST_SUITE(sx127x_recovery, NULL, suite_setup, before, after, NULL);
 ZTEST_SUITE(sx127x_lora, NULL, suite_setup, before, after, NULL);
 ZTEST_SUITE(sx127x_gfsk, NULL, suite_setup, before, after, NULL);
 ZTEST_SUITE(sx127x_power, NULL, suite_setup, before, after, NULL);

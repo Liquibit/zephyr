@@ -5,3 +5,19 @@ config LORA_NATIVE_RADIO
 	bool
 	help
 	  Operation handling shared by the native radio drivers.
+
+config LORA_NATIVE_RADIO_RX_CHECK_PERIOD
+	int "Period of the check of a continuous reception, in seconds"
+	default 10
+	range 0 3600
+	depends on LORA_NATIVE_RADIO
+	help
+	  A radio that resets itself while it listens, after a dip of its
+	  supply for instance, says nothing about it and receives nothing any
+	  more. While a reception without limit runs, ask the radio this often
+	  whether it still listens, and reset it and start the reception again
+	  if not. This takes a few short transfers, which do not disturb a
+	  packet that comes in. A radio that sleeps, in a duty cycle too, is
+	  left alone.
+
+	  0 disables the check.

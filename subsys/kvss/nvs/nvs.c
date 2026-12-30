@@ -697,7 +697,9 @@ static void nvs_sector_advance(struct nvs_fs *fs, uint32_t *addr)
 static int nvs_sector_close(struct nvs_fs *fs)
 {
 	struct nvs_ate close_ate;
+	uint32_t ate_wra = fs->ate_wra;
 	size_t ate_size;
+	int rc;
 
 	ate_size = nvs_al_size(fs, sizeof(struct nvs_ate));
 
@@ -711,7 +713,15 @@ static int nvs_sector_close(struct nvs_fs *fs)
 
 	nvs_ate_crc8_update(&close_ate);
 
-	(void)nvs_flash_ate_wrt(fs, &close_ate);
+	rc = nvs_flash_ate_wrt(fs, &close_ate);
+	if (rc) {
+		/* The sector is still open: when the next one is used anyway, the
+		 * next mount takes this one as the write sector and erases what is
+		 * in the next one.
+		 */
+		fs->ate_wra = ate_wra;
+		return rc;
+	}
 
 	nvs_sector_advance(fs, &fs->ate_wra);
 

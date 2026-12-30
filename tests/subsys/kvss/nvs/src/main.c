@@ -9,6 +9,7 @@
 #include <zephyr/ztest.h>
 
 #include <zephyr/drivers/flash.h>
+#include <zephyr/drivers/flash/flash_simulator.h>
 #include <zephyr/kvss/nvs.h>
 #include <zephyr/stats/stats.h>
 #include <zephyr/storage/flash_map.h>
@@ -1265,4 +1266,44 @@ ZTEST_F(nvs, test_nvs_write_stream)
 		zassert_true(err == 0, "erase failed err %d", err);
 	}
 }
+
+static int fail_write_byte(const struct device *dev, off_t offset, uint8_t data)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(offset);
+	ARG_UNUSED(data);
+
+	return -EIO;
+}
+
+/*
+ * A sector whose close ate cannot be written stays the write sector.
+ */
+ZTEST_F(nvs, test_nvs_sector_close_error)
+{
+	static const struct flash_simulator_cb fail_cb = {.write_byte = fail_write_byte};
+	struct nvs_fs *fs = &fixture->fs;
+	uint32_t value = 0x12345678;
+	uint32_t data;
+	int err;
+
+	err = nvs_mount(fs);
+	zassert_ok(err, "nvs_mount call failure: %d", err);
+	zassert_equal(nvs_write(fs, TEST_DATA_ID, &value, sizeof(value)), sizeof(value));
+
+	flash_simulator_set_callbacks(flash_dev, &fail_cb);
+	err = nvs_sector_use_next(fs);
+	flash_simulator_set_callbacks(flash_dev, NULL);
+	zexpect_equal(err, -EIO, "nvs_sector_use_next returned %d", err);
+
+	/* Stored where the next mount finds it */
+	value++;
+	zassert_equal(nvs_write(fs, TEST_DATA_ID, &value, sizeof(value)), sizeof(value));
+
+	err = nvs_mount(fs);
+	zassert_ok(err, "nvs_mount call failure: %d", err);
+	zassert_equal(nvs_read(fs, TEST_DATA_ID, &data, sizeof(data)), sizeof(data));
+	zassert_equal(data, value, "unexpected value %x", data);
+}
+
 #endif /* CONFIG_TEST_NVS_SIMULATOR */

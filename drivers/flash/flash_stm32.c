@@ -331,7 +331,6 @@ int flash_stm32_cr_lock(const struct device *dev, bool enable)
 	if (enable) {
 		rc = flash_stm32_wait_flash_idle(dev);
 		if (rc) {
-			flash_stm32_sem_give(dev);
 			return rc;
 		}
 	}
